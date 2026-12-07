@@ -70,8 +70,8 @@ typedef struct {
     union {
         uint8_t raw;
         struct {
-            nls_method_t nls_method : 4;
-            d7ap_addressee_id_type_t id_type : 2;
+            uint8_t nls_method : 4; /* nls_method_t */
+            uint8_t id_type : 2; /* d7ap_addressee_id_type_t */
             uint8_t _rfu : 2;
         };
     };
@@ -137,8 +137,8 @@ typedef struct {
     union {
         uint8_t raw;
         struct {
-            d7ap_session_resp_mode_t qos_resp_mode : 3;
-            d7ap_session_retry_mode_t qos_retry_mode: 3;
+            uint8_t qos_resp_mode : 3; /* d7ap_session_resp_mode_t */
+            uint8_t qos_retry_mode: 3; /* d7ap_session_retry_mode_t */
         };
     };
 } d7ap_session_qos_t;

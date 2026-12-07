@@ -160,7 +160,7 @@ typedef struct {
     union {
         uint8_t raw;
         struct {
-            alp_operation_t operation : 6;
+            uint8_t operation : 6; /* alp_operation_t */
             bool b6 : 1;
             bool b7 : 1;
         };
@@ -173,7 +173,7 @@ typedef struct {
     union {
         uint8_t raw;
         struct {
-            alp_operation_t operation : 6;
+            uint8_t operation : 6; /* alp_operation_t */
             bool response_requested : 1;
             bool group : 1;
         };
@@ -186,7 +186,7 @@ typedef struct {
     union {
         uint8_t raw;
         struct {
-            alp_operation_t operation : 6;
+            uint8_t operation : 6; /* alp_operation_t */
             bool _rfu : 1;
             bool respond_when_completed : 1;
         };
@@ -199,7 +199,7 @@ typedef struct {
     union {
         uint8_t raw;
         struct {
-            alp_operation_t operation : 6;
+            uint8_t operation : 6; /* alp_operation_t */
             bool error : 1;
             bool _rfu : 1;
         };
@@ -258,7 +258,7 @@ typedef struct __attribute__((packed)) {
         struct {
             uint8_t param : 4;
             bool mask : 1;
-            alp_query_code_type_t type : 3;
+            uint8_t type : 3; /* alp_query_code_type_t */
         };
     } code;
     uint32_t compare_operand_length;

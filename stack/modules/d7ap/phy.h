@@ -99,9 +99,9 @@ typedef enum
  */
 typedef struct
 {
-    phy_coding_t ch_coding: 2;          /**< The 'coding' field in the channel header */
-    phy_channel_class_t ch_class: 2;    /**< The 'class' field in the channel header */
-    phy_channel_band_t ch_freq_band: 3; /**< The frequency 'band' field in the channel header */
+    uint8_t ch_coding: 2; /**< phy_coding_t: The 'coding' field in the channel header */
+    uint8_t ch_class: 2; /**< phy_channel_class_t: The 'class' field in the channel header */
+    uint8_t ch_freq_band: 3; /**< phy_channel_band_t: The frequency 'band' field in the channel header */
     uint8_t _rfu: 1;
 } phy_channel_header_t;
 

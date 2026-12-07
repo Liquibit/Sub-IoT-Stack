@@ -68,8 +68,8 @@ typedef struct __attribute__((__packed__)){
     union {
         uint16_t raw_itf_ctrl;
         struct{
-            itf_ctrl_action_t action;
-            alp_itf_id_t interface;
+            uint8_t action; /* itf_ctrl_action_t */
+            uint8_t interface; /* alp_itf_id_t */
         };
     };
 } itf_ctrl_t;

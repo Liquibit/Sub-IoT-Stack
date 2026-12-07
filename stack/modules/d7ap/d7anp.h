@@ -62,7 +62,7 @@ typedef struct {
         uint8_t raw;
         struct {
             uint8_t nls_method : 4;
-            d7ap_addressee_id_type_t origin_id_type : 2;
+            uint8_t origin_id_type : 2; /* d7ap_addressee_id_type_t */
             bool hop_enabled : 1;
             bool origin_void : 1;
         };
