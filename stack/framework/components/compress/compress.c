@@ -41,4 +41,7 @@ uint8_t compress_data(uint16_t value, bool ceil)
             return (uint8_t)( i<<5 | mantissa);
         }
     }
+
+    // not reached: any 16-bit value fits in the largest exponent
+    return 0xFF;
 }

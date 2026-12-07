@@ -17,6 +17,9 @@
  * limitations under the License.
  */
 
+#include <stdio.h>
+#include <string.h>
+
 #include "engineering_mode.h"
 #include "MODULE_D7AP_defs.h"
 
@@ -136,7 +139,10 @@ static void packet_received_em(packet_t* packet) {
       
       if(msg_counter % 5 == 0) {
         char to_uart_uint[40];
-        sprintf(to_uart_uint, "PER %i%%. Counter %i, rssi %idBm      ", (int)per, msg_counter, packet->hw_radio_packet.rx_meta.rssi);
+        int len = snprintf(to_uart_uint, sizeof(to_uart_uint), "PER %i%%. Counter %i, rssi %idBm", (int)per, msg_counter, packet->hw_radio_packet.rx_meta.rssi);
+        // pad with spaces, to overwrite the previous message on a terminal
+        if (len >= 0 && len < (int)sizeof(to_uart_uint))
+            memset(&to_uart_uint[len], ' ', sizeof(to_uart_uint) - len);
         modem_interface_transfer_bytes((uint8_t*)to_uart_uint, 40, 0x04); //SERIAL_MESSAGE_TYPE_LOGGING
         DPRINT("PER = %i%%\n counter <%i>, rssi <%idBm>, length <%i>, timestamp <%lu>\n", (int)per, msg_counter, packet->hw_radio_packet.rx_meta.rssi, packet->hw_radio_packet.length + 1, packet->hw_radio_packet.rx_meta.timestamp);
       }

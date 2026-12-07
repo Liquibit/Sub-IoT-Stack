@@ -25,6 +25,7 @@
 #include "alp.h"
 #include "dae.h"
 #include "fifo.h"
+#include "fs.h"
 #include "log.h"
 #include "shell.h"
 #include "timer.h"
@@ -490,7 +491,6 @@ static alp_status_codes_t process_op_indirect_forward(
 {
     DPRINT("indirect fwd");
     bool re_read = false;
-    alp_control_t ctrl;
     if ((previous_interface_file_id != action->indirect_interface_operand.interface_file_id)
         || interface_file_changed) {
         re_read = true;
@@ -520,7 +520,7 @@ static alp_status_codes_t process_op_indirect_forward(
                 d7ap_fs_read_file(action->indirect_interface_operand.interface_file_id, 1,
                     session_config_saved.itf_config, &itf_cfg_len, ROOT_AUTH);
             }
-            if (!ctrl.b7)
+            if (!action->ctrl.b7)
                 memcpy(session_config->itf_config, session_config_saved.itf_config, interfaces[i]->itf_cfg_len);
 #ifdef MODULE_D7AP
             else { // overload bit set

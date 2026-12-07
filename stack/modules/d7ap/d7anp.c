@@ -98,6 +98,7 @@ static inline uint8_t get_auth_len(uint8_t nls_method)
         return 4;
     default:
         assert(false);
+        return 0;
     }
 }
 #endif
@@ -473,7 +474,7 @@ bool d7anp_unsecure_payload(packet_t *packet, uint8_t index)
     uint8_t auth[AES_BLOCK_SIZE];
     uint8_t auth_len;
     uint32_t payload_len;
-    uint8_t *tag;
+    uint8_t *tag = NULL;
     uint8_t add[AES_BLOCK_SIZE];
     uint8_t add_len = 0;
 
