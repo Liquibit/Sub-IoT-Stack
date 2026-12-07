@@ -50,7 +50,7 @@ typedef enum {
 
 typedef struct __attribute__((__packed__)) {
     uint8_t attempts;
-    lorawan_stack_status_t error_state;
+    uint8_t error_state; // lorawan_stack_status_t, one byte as with the short enums of bare-metal ARM
     uint16_t duty_cycle_wait_time;
 } lorawan_session_result_t;
 
@@ -91,9 +91,14 @@ lorawan_stack_status_t lorawan_stack_send(uint8_t* payload, uint8_t length, uint
 uint16_t lorawan_get_duty_cycle_delay();
 
 
+#ifndef __ZEPHYR__
+// Private to lorawan_stack.c of the LoRaMac-node integration, which uses them before their
+// definition. The Zephyr integration uses the Zephyr LoRaWAN stack instead and has no
+// definition, which other sources including this header would warn about.
 static uint8_t* lorawan_get_deveui( void );
 static uint8_t* lorawan_get_appeui( void );
 
 static void lorawan_set_antenna_gain(uint8_t file_id);
+#endif
 #endif //LORAWAN_STACK_H
 

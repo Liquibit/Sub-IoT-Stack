@@ -49,7 +49,8 @@ void lorawan_rx(lorawan_AppData_t *AppData)
     DPRINT("command from LoRaWAN");
     alp_command_t* command = alp_layer_command_alloc(false, false);
     if (command == NULL) {
-        assert(false); // TODO error handling
+        log_print_error_string("LoRaWAN downlink dropped, no ALP command available");
+        return;
     }
 
     command->origin_itf_id = ALP_ITF_ID_LORAWAN_OTAA;
@@ -83,14 +84,15 @@ void lorawan_command_completed(lorawan_stack_status_t status, uint8_t attempts)
 
 static void lorawan_status_callback(lorawan_stack_status_t status, uint8_t attempts)
 {
-
+    // the command which started the join is not sent, so it is not reported as successful
+    error_t status_buffer = (error_t)status;
     alp_interface_status_t result = (alp_interface_status_t) {
         .itf_id = ALP_ITF_ID_LORAWAN_OTAA,
         .len = 4
     };
     add_interface_status_lorawan(result.itf_status, attempts, status);
 
-    alp_layer_forwarded_command_completed(lorawan_trans_id, NULL, &result, (status == LORAWAN_STACK_JOIN_FAILED) || (status == LORAWAN_STACK_JOINED)); 
+    alp_layer_forwarded_command_completed(lorawan_trans_id, &status_buffer, &result, (status == LORAWAN_STACK_JOIN_FAILED) || (status == LORAWAN_STACK_JOINED));
 }
 
 static error_t lorawan_send_otaa(uint8_t* payload, uint8_t payload_length, uint8_t expected_response_length, uint16_t* trans_id, alp_interface_config_t* itf_cfg)
