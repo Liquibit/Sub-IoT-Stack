@@ -1,0 +1,49 @@
+common:
+  tags:
+    - sub-iot
+  modules:
+    - sub-iot
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+    - b_l072z_lrwan1
+  integration_platforms:
+    - native_sim
+tests:
+  sub_iot.stack: {}
+  sub_iot.stack.eeprom:
+    platform_exclude:
+      - b_l072z_lrwan1
+    extra_dtc_overlay_files:
+      - eeprom.overlay
+    extra_configs:
+      - CONFIG_EEPROM=y
+      # Start every run with an erased EEPROM, as on the first boot of a device
+      - CONFIG_NATIVE_EXTRA_CMDLINE_ARGS="--device_id=305419896 --eeprom_in_ram"
+  sub_iot.stack.uart:
+    platform_exclude:
+      - b_l072z_lrwan1
+    extra_dtc_overlay_files:
+      - uart.overlay
+    extra_configs:
+      - CONFIG_EMUL=y
+      - CONFIG_SERIAL=y
+      - CONFIG_SUB_IOT_MODEM_INTERFACE=y
+      # Low power states, provided by the test
+      - CONFIG_TEST_PROVIDE_PM_HOOKS=y
+      - CONFIG_PM=y
+  sub_iot.stack.phy:
+    # The SX1276 emulator on the emulated SPI bus
+    platform_exclude:
+      - b_l072z_lrwan1
+    extra_dtc_overlay_files:
+      - phy.overlay
+    extra_configs:
+      - CONFIG_GPIO=y
+      - CONFIG_LORA=y
+      - CONFIG_LORA_MODULE_BACKEND_NATIVE=y
+      - CONFIG_EMUL=y
+      - CONFIG_SPI_EMUL=y
+      - CONFIG_GPIO_EMUL=y
+      # Time the radio finer than the 1 ms of the Sub-IoT timer
+      - CONFIG_SYS_CLOCK_TICKS_PER_SEC=10000
