@@ -1,7 +1,7 @@
 name: sub-iot
 build:
-  cmake-ext: True
-  kconfig-ext: True
+  cmake: zephyr
+  kconfig: zephyr/Kconfig
 security:
   external-references:
     - pkg:github/Sub-IoT/Sub-IoT-Stack
