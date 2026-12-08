@@ -1,0 +1,21 @@
+sample:
+  name: Sub-IoT DASH7 gateway
+  description: DASH7 gateway forwarding received ALP commands over a serial interface
+common:
+  modules:
+    - sub-iot
+  tags:
+    - sub-iot
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+    - b_l072z_lrwan1
+  integration_platforms:
+    - native_sim
+  harness: console
+  harness_config:
+    type: one_line
+    regex:
+      - "DASH7 gateway ready"
+tests:
+  sample.modules.sub_iot.gateway: {}

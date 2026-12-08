@@ -282,5 +282,12 @@ EEPROM file with ``--eeprom``, its own identifier with ``--device_id`` and its o
 with ``--seed``: the stack draws its random numbers, such as its CSMA-CA slots, from the entropy
 driver.
 
+Samples
+*******
+
+* `modem <samples/modem/README.rst>`__
+* `gateway <samples/gateway/README.rst>`__
+* `sensor_push <samples/sensor_push/README.rst>`__
+
 .. _DASH7 Alliance Protocol:
    https://dash7-alliance.org

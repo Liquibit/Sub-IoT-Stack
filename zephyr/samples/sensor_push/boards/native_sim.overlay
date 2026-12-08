@@ -1,0 +1,40 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * Emulated SX1276 transceiver, the DASH7 radio, on the emulated SPI bus, with
+ * its DIO lines on the emulated GPIO controller. The file system uses the
+ * simulated EEPROM.
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	aliases {
+		lora0 = &lora0;
+	};
+
+	chosen {
+		zephyr,sub-iot-eeprom = &eeprom0;
+	};
+};
+
+&spi0 {
+	status = "okay";
+
+	lora0: lora@0 {
+		compatible = "semtech,sx1276";
+		reg = <0>;
+		spi-max-frequency = <DT_FREQ_M(10)>;
+		reset-gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+		dio-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>,
+			    <&gpio0 4 GPIO_ACTIVE_HIGH>,
+			    <&gpio0 5 GPIO_ACTIVE_HIGH>,
+			    <&gpio0 6 GPIO_ACTIVE_HIGH>,
+			    <&gpio0 7 GPIO_ACTIVE_HIGH>,
+			    <&gpio0 8 GPIO_ACTIVE_HIGH>;
+		power-amplifier-output = "pa-boost";
+	};
+};

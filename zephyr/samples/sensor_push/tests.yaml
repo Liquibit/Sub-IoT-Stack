@@ -1,0 +1,50 @@
+sample:
+  name: Sub-IoT sensor push
+  description: Sensor pushing measurements over DASH7 or LoRaWAN
+common:
+  modules:
+    - sub-iot
+  tags:
+    - sub-iot
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+    - b_l072z_lrwan1
+  integration_platforms:
+    - native_sim
+  harness: console
+  harness_config:
+    type: multi_line
+    ordered: true
+    regex:
+      - "DASH7 sensor ready"
+      - "Pushing measurement 0"
+tests:
+  sample.modules.sub_iot.sensor_push: {}
+  sample.modules.sub_iot.sensor_push.lorawan:
+    modules:
+      - sub-iot
+      - mbedtls
+    harness_config:
+      type: multi_line
+      ordered: true
+      regex:
+        - "LoRaWAN sensor ready"
+        - "Pushing measurement 0"
+        # The join request
+        - "TX: freq=868"
+    extra_args:
+      - EXTRA_CONF_FILE=overlay-lorawan.conf
+  sample.modules.sub_iot.sensor_push.lorawan_loramac_node:
+    build_only: true
+    modules:
+      - sub-iot
+      - loramac-node
+    # LoRaMac-node has no driver for the emulated SX1276
+    platform_exclude:
+      - native_sim
+      - native_sim/native/64
+    integration_platforms:
+      - b_l072z_lrwan1
+    extra_args:
+      - EXTRA_CONF_FILE=overlay-lorawan-loramac-node.conf

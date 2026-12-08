@@ -1,0 +1,21 @@
+sample:
+  name: Sub-IoT DASH7 modem
+  description: DASH7 modem controlled with ALP commands over a serial interface
+common:
+  modules:
+    - sub-iot
+  tags:
+    - sub-iot
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+    - b_l072z_lrwan1
+  integration_platforms:
+    - native_sim
+  harness: console
+  harness_config:
+    type: one_line
+    regex:
+      - "DASH7 modem ready, UID [0-9a-f]{16}"
+tests:
+  sample.modules.sub_iot.modem: {}

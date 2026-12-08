@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "Sub-IoT sensor push sample"
+
+config SAMPLE_SENSOR_PUSH_INTERVAL
+	int "Interval between measurements in seconds"
+	default 10
+	range 1 3600
+	help
+	  Time between the completion of a transmission and the next
+	  measurement.
+
+configdefault SUB_IOT_D7AP_TX_POWER_MAX
+	# Transmit as the Sub-IoT platform of the board, which leaves PA_BOOST unused
+	default 15 if SUB_IOT_D7AP && BOARD_B_L072Z_LRWAN1
+
+configdefault COMMON_LIBC_MALLOC_ARENA_SIZE
+	# Mbed TLS allocates its AES and CMAC contexts, about 400 bytes: reserve the heap
+	# for them, so that the link fails when it does not fit
+	default 512 if LORAWAN_NATIVE && BOARD_B_L072Z_LRWAN1
+
+source "Kconfig.zephyr"

@@ -1,0 +1,16 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	chosen {
+		zephyr,sub-iot-uart = &usart1;
+		zephyr,sub-iot-eeprom = &eeprom;
+	};
+};
+
+&usart1 {
+	status = "okay";
+	current-speed = <115200>;
+};
