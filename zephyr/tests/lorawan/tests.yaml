@@ -1,0 +1,16 @@
+common:
+  tags:
+    - sub-iot
+    - lorawan
+  modules:
+    - sub-iot
+    - loramac-node
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim
+  extra_dtc_overlay_files:
+    - lora.overlay
+tests:
+  sub_iot.lorawan: {}
