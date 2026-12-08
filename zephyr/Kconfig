@@ -194,6 +194,7 @@ endmenu
 menuconfig SUB_IOT_D7AP
 	bool "DASH7 Alliance Protocol interface"
 	default y
+	depends on !LORAWAN
 	depends on LORA_HAS_GFSK_PACKET_LEN_CB
 	depends on LORA_HAS_GFSK_STREAM
 	depends on LORA_HAS_RSSI
@@ -204,7 +205,9 @@ menuconfig SUB_IOT_D7AP
 	  frames are sent and received in GFSK mode by the LoRa driver of the
 	  radio with alias lora0, which must support variable length frames
 	  with a length callback, streamed frames and RSSI measurements, as
-	  the native SX127x driver does.
+	  the native SX127x driver does. It cannot be enabled together with
+	  LoRaWAN: both use the radio, and the LoRaWAN API cannot stop a join
+	  or an uplink in progress when switching to DASH7.
 
 if SUB_IOT_D7AP
 
@@ -283,6 +286,75 @@ config SUB_IOT_D7AP_ENGINEERING_MODE
 
 endif # SUB_IOT_D7AP
 
+menuconfig SUB_IOT_LORAWAN
+	bool "LoRaWAN interface"
+	default y
+	depends on LORAWAN
+	imply LORAWAN_NATIVE_DUTY_CYCLE if LORAWAN_REGION_EU868
+	help
+	  ALP interface over the Zephyr LoRaWAN subsystem, using over-the-air
+	  activation. The device EUI is the UID file of the file system and
+	  the join EUI and application key are read from the LoRaWAN keys
+	  file (0x41). ALP commands are forwarded to it with the interface ID
+	  ALP_ITF_ID_LORAWAN_OTAA and downlinks are executed as ALP commands.
+
+if SUB_IOT_LORAWAN
+
+config SUB_IOT_LORAWAN_WORKQUEUE_STACK_SIZE
+	int "Work queue stack size"
+	default 2048
+	help
+	  Stack size of the work queue running the blocking LoRaWAN join and
+	  send requests.
+
+config SUB_IOT_LORAWAN_WORKQUEUE_PRIORITY
+	int "Work queue priority"
+	default 5
+	help
+	  Priority of the work queue running the blocking LoRaWAN join and
+	  send requests.
+
+config SUB_IOT_LORAWAN_JOIN_TRIALS
+	int "Join attempts"
+	default 48
+	range 1 255
+	help
+	  Number of join attempts before the join is reported as failed. The
+	  requests which the LoRaMac-node backend refuses because of the duty
+	  cycle count as attempts.
+
+config SUB_IOT_LORAWAN_JOIN_RETRY_INTERVAL
+	int "Join retry interval in seconds"
+	default 10
+	range 1 3600
+	help
+	  Delay between a failed join request and the next one. The native
+	  LoRaWAN backend delays the requests further when the duty cycle
+	  requires it, the LoRaMac-node backend refuses them, which counts as
+	  a failed attempt.
+
+config SUB_IOT_LORAWAN_CONF_MSG_TRIES
+	int "Transmissions of a confirmed message"
+	default 8
+	range 1 15
+	help
+	  Number of transmissions of a confirmed uplink before it is reported
+	  as not acknowledged.
+
+config SUB_IOT_LORAWAN_MIN_DATARATE
+	int "Lowest data rate"
+	default 1 if LORAWAN_REGION_US915
+	default 3 if LORAWAN_REGION_AS923
+	default 0
+	range 0 15
+	help
+	  Lower data rates in the interface configuration are raised to this
+	  one. The defaults are those of the LoRaWAN stack of Sub-IoT: the
+	  lowest data rates of these regions only allow payloads too short for
+	  most ALP commands.
+
+endif # SUB_IOT_LORAWAN
+
 menu "Application Layer Protocol"
 
 config SUB_IOT_ALP_MAX_ACTIVE_COMMAND_COUNT
@@ -303,7 +375,7 @@ config SUB_IOT_ALP_SERIAL_INTERFACE
 	depends on SUB_IOT_MODEM_INTERFACE
 	help
 	  Expose ALP over the serial modem interface, so a host can use the
-	  device as a DASH7 modem.
+	  device as a DASH7 or LoRaWAN modem.
 
 endmenu
 

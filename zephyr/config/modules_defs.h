@@ -17,4 +17,8 @@
 #define MODULE_D7AP
 #endif
 
+#ifdef CONFIG_SUB_IOT_LORAWAN
+#define MODULE_LORAWAN
+#endif
+
 #endif /* SUB_IOT_ZEPHYR_CONFIG_MODULES_DEFS_H_ */

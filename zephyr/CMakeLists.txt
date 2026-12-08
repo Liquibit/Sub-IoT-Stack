@@ -97,6 +97,13 @@ if(CONFIG_SUB_IOT)
     ${SUB_IOT_MODULES_DIR}/d7ap/packet_queue.c
   )
 
+  # Sub-IoT ALP interface on top of the Zephyr LoRaWAN subsystem, which
+  # replaces the LoRaMac-node integration of the Sub-IoT build
+  zephyr_library_sources_ifdef(CONFIG_SUB_IOT_LORAWAN
+    platform/lorawan.c
+    ${SUB_IOT_MODULES_DIR}/alp/lorawan_interface.c
+  )
+
   zephyr_library_sources_ifdef(CONFIG_SUB_IOT_LOG platform/log.c)
 
   zephyr_library_sources_ifdef(CONFIG_SUB_IOT_MODEM_INTERFACE
