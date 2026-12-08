@@ -1,0 +1,24 @@
+common:
+  tags:
+    - sub-iot
+  modules:
+    - sub-iot
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim
+  # The tests run the samples, they do not build an application of their own
+  build: false
+  harness: pytest
+  timeout: 120
+tests:
+  sub_iot.d7ap_air.push:
+    harness_config:
+      pytest_root:
+        - "pytest/test_push.py"
+    required_applications:
+      - application: sample.modules.sub_iot.gateway
+        path: ../../samples/gateway
+      - application: sample.modules.sub_iot.sensor_push
+        path: ../../samples/sensor_push

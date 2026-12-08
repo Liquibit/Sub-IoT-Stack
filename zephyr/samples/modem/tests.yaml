@@ -19,3 +19,16 @@ common:
       - "DASH7 modem ready, UID [0-9a-f]{16}"
 tests:
   sample.modules.sub_iot.modem: {}
+  sample.modules.sub_iot.modem.pytest:
+    platform_allow:
+      - native_sim
+      - native_sim/native/64
+    # Runs the build of sample.modules.sub_iot.modem
+    build: false
+    required_applications:
+      - application: sample.modules.sub_iot.modem
+    harness: pytest
+    harness_config:
+      pytest_root:
+        - "pytest/test_modem.py"
+    timeout: 60
