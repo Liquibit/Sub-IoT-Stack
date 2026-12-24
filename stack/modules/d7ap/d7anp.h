@@ -47,7 +47,9 @@ typedef struct packet packet_t;
 #define ALLOW_NEW_SSR_ENTRY_IN_BCAST 0x02
 
 #define FG_SCAN_TIMEOUT    200   // expressed in Ti, to be adjusted
-#define FG_SCAN_STARTUP_TIME 3   // to be adjusted per platform
+#ifndef FG_SCAN_STARTUP_TIME
+#define FG_SCAN_STARTUP_TIME 3   // to be adjusted per platform, or set in MODULE_D7AP_defs.h
+#endif
 #define CLK_ACCURACY_100_MS 1 // safety margin to start the FG scan before the designated ETA, this represents the amount of ticks the used clock can stray in 100 ms (in this case an accuracy of 1%)
 
 
