@@ -247,7 +247,7 @@ static bool parse_op_forward(alp_command_t* command, alp_action_t* action)
     }
 
     for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
-        if (action->interface_config.itf_id == interfaces[i]->itf_id) {
+        if (interfaces[i] && (action->interface_config.itf_id == interfaces[i]->itf_id)) {
             if(fifo_pop(cmd_fifo, action->interface_config.itf_config, interfaces[i]->itf_cfg_len) != SUCCESS)
                 return false;
             DPRINT("FORWARD %02X", action->interface_config.itf_id);
@@ -349,7 +349,7 @@ static bool parse_operand_interface_config(alp_command_t* command, alp_action_t*
     if(fifo_pop(cmd_fifo, &action->interface_config.itf_id, 1) != SUCCESS)
         return false;
     for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
-        if (action->interface_config.itf_id == interfaces[i]->itf_id) {
+        if (interfaces[i] && (action->interface_config.itf_id == interfaces[i]->itf_id)) {
             // session_config->itf_id = *itf_id;
             if (action->interface_config.itf_id == ALP_ITF_ID_D7ASP) {
 #ifdef MODULE_D7AP
@@ -391,7 +391,7 @@ static bool parse_operand_indirect_interface(alp_command_t* command, alp_action_
         if(d7ap_fs_read_file(action->indirect_interface_operand.interface_file_id, 0, &itf_id, &length, ROOT_AUTH) != SUCCESS)
             return false;
         for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
-            if (itf_id == interfaces[i]->itf_id) {
+            if (interfaces[i] && (itf_id == interfaces[i]->itf_id)) {
 #ifdef MODULE_D7AP
                 if(fifo_pop(cmd_fifo, action->indirect_interface_operand.overload_data, 2) != SUCCESS)
                     return false;

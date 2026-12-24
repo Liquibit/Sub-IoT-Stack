@@ -512,7 +512,7 @@ static alp_status_codes_t process_op_indirect_forward(
     }
 
     for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
-        if (*itf_id == interfaces[i]->itf_id) {
+        if (interfaces[i] && (*itf_id == interfaces[i]->itf_id)) {
             session_config->itf_id = *itf_id;
             if (re_read) {
                 session_config_saved.itf_id = *itf_id;
@@ -631,8 +631,8 @@ static bool forward_command(alp_command_t* command, alp_interface_config_t* itf_
     alp_interface_status_t empty_itf_status = { .itf_id = 0, .len = 0 };
 
     for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
-        if (command->forward_itf_id == interfaces[i]->itf_id) {
-            if(interfaces[i] && interfaces[i]->unique) {
+        if (interfaces[i] && (command->forward_itf_id == interfaces[i]->itf_id)) {
+            if(interfaces[i]->unique) {
                 if(current_itf_ctrl.action == ITF_STOP) {
                     command->trans_id = command->tag_id;
                     error_t err = ALP_STATUS_ITF_STOPPED;
@@ -851,7 +851,8 @@ static void process_async(void* arg)
 
         if (command->forward_itf_id != ALP_ITF_ID_HOST) {
             if (!command->is_response) {
-                forward_command(command, &forward_interface_config);
+                if (!forward_command(command, &forward_interface_config))
+                    free_command(command);
                 free_command(resp_command); // command itself will be free-ed when interface responds with this command
                                             // with correct tag
                 return;
@@ -861,11 +862,12 @@ static void process_async(void* arg)
         }
     }
 
-#ifdef MODULE_D7AP
+#if defined(MODULE_D7AP) || defined(MODULE_LORAWAN)
     if (command->use_d7aactp) {
         DPRINT("Using D7AActP, transmit response to the configured interface");
         resp_command->forward_itf_id = command->d7aactp_interface_config.itf_id;
-        forward_command(resp_command, &command->d7aactp_interface_config);
+        if (!forward_command(resp_command, &command->d7aactp_interface_config))
+            free_command(resp_command);
         free_command(command);
         return;
     }
@@ -1038,7 +1040,7 @@ void alp_layer_received_response(uint16_t trans_id, uint8_t* payload, uint8_t pa
     alp_layer_process(resp);
 }
 
-#ifdef MODULE_D7AP
+#if defined(MODULE_D7AP) || defined(MODULE_LORAWAN)
 void alp_layer_process_d7aactp(alp_interface_config_t* interface_config, uint8_t* alp_command, uint32_t alp_command_length)
 {
     // TODO refactor, might be removed
@@ -1059,5 +1061,5 @@ void alp_layer_process_d7aactp(alp_interface_config_t* interface_config, uint8_t
     
     alp_layer_process(command);
 }
-#endif // MODULE_D7AP
+#endif // defined(MODULE_D7AP) || defined(MODULE_LORAWAN)
 

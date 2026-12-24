@@ -75,7 +75,7 @@ static inline bool is_file_defined(uint8_t file_id)
     return (stat != NULL);
 }
 
-#if defined(MODULE_ALP) && defined(MODULE_D7AP)
+#if defined(MODULE_ALP) && (defined(MODULE_D7AP) || defined(MODULE_LORAWAN))
 static int execute_d7a_action_protocol(uint8_t action_file_id, uint8_t interface_file_id)
 {
   // TODO interface_file_id is optional, how do we code this in file header?
@@ -98,7 +98,7 @@ static int execute_d7a_action_protocol(uint8_t action_file_id, uint8_t interface
   alp_layer_process_d7aactp(&itf_cfg, file_buffer, action_len);
   return SUCCESS;
 }
-#endif // defined(MODULE_ALP) && defined(MODULE_D7AP)
+#endif // defined(MODULE_ALP) && (defined(MODULE_D7AP) || defined(MODULE_LORAWAN))
 
 void d7ap_fs_init()
 {
@@ -193,7 +193,7 @@ int d7ap_fs_read_file(uint8_t file_id, uint32_t offset, uint8_t* buffer, uint32_
   if (rtc != 0)
     return rtc;
 
-#if defined(MODULE_ALP) && defined(MODULE_D7AP)
+#if defined(MODULE_ALP) && (defined(MODULE_D7AP) || defined(MODULE_LORAWAN))
   if(header.file_properties.action_protocol_enabled == true
      && header.file_properties.action_condition == D7A_ACT_COND_READ)
   {
@@ -201,7 +201,7 @@ int d7ap_fs_read_file(uint8_t file_id, uint32_t offset, uint8_t* buffer, uint32_
     if(rtc != SUCCESS)
       return rtc;
   }
-#endif // defined(MODULE_ALP) && defined(MODULE_D7AP)
+#endif // defined(MODULE_ALP) && (defined(MODULE_D7AP) || defined(MODULE_LORAWAN))
 
   return 0;
 }
@@ -281,7 +281,7 @@ int d7ap_fs_write_file_with_callback(uint8_t file_id, uint32_t offset, const uin
     return rtc;
 
 
-#if defined(MODULE_ALP) && defined(MODULE_D7AP)
+#if defined(MODULE_ALP) && (defined(MODULE_D7AP) || defined(MODULE_LORAWAN))
   if(header.file_properties.action_protocol_enabled == true
     && header.file_properties.action_condition == D7A_ACT_COND_WRITE) // TODO ALP_ACT_COND_WRITEFLUSH?
   {
@@ -289,7 +289,7 @@ int d7ap_fs_write_file_with_callback(uint8_t file_id, uint32_t offset, const uin
     if(rtc != SUCCESS)
       return rtc;
   }
-#endif // defined(MODULE_ALP) && defined(MODULE_D7AP)
+#endif // defined(MODULE_ALP) && (defined(MODULE_D7AP) || defined(MODULE_LORAWAN))
 
   if (file_modified_callbacks[file_id] && trigger_modified_cb)
       file_modified_callbacks[file_id](file_id);

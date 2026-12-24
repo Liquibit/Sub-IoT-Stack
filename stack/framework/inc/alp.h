@@ -323,7 +323,7 @@ typedef struct {
     uint8_t tag_id;
     alp_interface_status_t origin_itf_status;
     alp_itf_id_t origin_itf_id; // TODO can be removed, itf id stored in origin_itf_status
-#ifdef MODULE_D7AP // TODO add separate flag to disable D7AActP?
+#if defined(MODULE_D7AP) || defined(MODULE_LORAWAN) // TODO add separate flag to disable D7AActP?
     bool use_d7aactp;
     alp_interface_config_t d7aactp_interface_config;
 #endif

@@ -111,7 +111,7 @@ static error_t lorawan_send_otaa(uint8_t* payload, uint8_t payload_length, uint8
             lorawan_trans_id--; // we don't need to keep track of this new transid as it is completed immediately
     } else { 
         DPRINT("OTAA not joined yet");
-        if(status == LORAWAN_STACK_ALREADY_JOINING)
+        if((status == LORAWAN_STACK_ALREADY_JOINING) || (status == LORAWAN_STACK_ALREADY_TRANSMITTING))
             lorawan_trans_id--; // we don't need to keep track of this new transid as it is completed immediately
     }
     lorawan_error_handler(trans_id, status);
