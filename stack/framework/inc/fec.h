@@ -63,6 +63,14 @@ typedef struct {
 
 uint16_t fec_encode(uint8_t *data, uint16_t nbytes);
 uint16_t fec_decode_packet(uint8_t* data, uint16_t packet_length, uint16_t output_length);
+
+/*
+ * Decode a frame as it comes in, as fec_decode_packet() does: start with the coded length of
+ * the frame, then give it 4 coded bytes at a time. The decoded bytes go to output, which takes
+ * packet_length / 2 bytes. Returns false once the frame is decoded.
+ */
+void fec_decode_start(uint8_t* output, uint16_t packet_length);
+bool fec_decode_next(uint8_t* input);
 uint16_t fec_calculated_decoded_length(uint16_t packet_length);
 
 #ifdef __cplusplus

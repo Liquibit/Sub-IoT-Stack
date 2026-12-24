@@ -33,7 +33,8 @@
 
 #define INITIAL_FECSTATE 0x00
 #define TRELLIS_TERMINATOR 0x0B
-#define FEC_BUFFER_SIZE 256
+// The longest frame of 255 bytes, with a trellis terminator of up to 3 bytes
+#define FEC_BUFFER_SIZE 258
 
 #define INTERLEAVING
 
@@ -214,24 +215,11 @@ uint16_t fec_encode(uint8_t *data, uint16_t nbytes)
 	return length;
 }
 
-uint16_t fec_decode_packet(uint8_t* data, uint16_t packet_length, uint16_t output_length)
+void fec_decode_start(uint8_t* output, uint16_t packet_length)
 {
-	uint8_t* output = data_buffer;
-	if(output_length < packet_length)
-	{
-		DPRINT("FEC decoding error: buffer to small\n");
-		return 0;
-	}
-
-	if(packet_length % 4 != 0)
-	{
-		DPRINT("FEC decoding error: data 32 bit aligned\n");
-		return 0;
-	}
-
 	output_buffer = output;
 	packetlength = packet_length;
-	output_packet_length = output_length;
+	output_packet_length = packet_length;
 
 	processedbytes = 0;
 	fecprocessedbytes = 0;
@@ -245,8 +233,32 @@ uint16_t fec_decode_packet(uint8_t* data, uint16_t packet_length, uint16_t outpu
 
 	vstate.old = vstate.states1;
 	vstate.new = vstate.states2;
+}
+
+bool fec_decode_next(uint8_t* input)
+{
+	return fec_decode(input);
+}
+
+uint16_t fec_decode_packet(uint8_t* data, uint16_t packet_length, uint16_t output_length)
+{
+	if(output_length < packet_length)
+	{
+		DPRINT("FEC decoding error: buffer to small\n");
+		return 0;
+	}
+
+	if(packet_length % 4 != 0)
+	{
+		DPRINT("FEC decoding error: data 32 bit aligned\n");
+		return 0;
+	}
+
+	fec_decode_start(data_buffer, packet_length);
+	output_packet_length = output_length;
 
 	uint16_t decoded_length = 0;
+	int16_t i;
 
 	for(i = 0; i < packet_length; i = i + 4)
 	{
