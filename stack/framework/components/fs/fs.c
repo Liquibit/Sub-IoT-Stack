@@ -184,7 +184,7 @@ int _fs_create_file(uint8_t file_id, fs_blockdevice_types_t bd_type, const uint8
     if (_is_file_defined(file_id))
         return -EEXIST;
 
-    if((bd_data_offset[bd_type] + length) > bd[bd_type]->size)
+    if(length > bd[bd_type]->size || bd_data_offset[bd_type] > bd[bd_type]->size - length)
     {
         return -ENOMEM;
     }

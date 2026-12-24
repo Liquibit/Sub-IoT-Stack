@@ -220,6 +220,8 @@ static bool parse_operand_status(alp_command_t* command, alp_action_t* action, b
         uint32_t temp_len;
         if(!alp_parse_length_operand(cmd_fifo, &temp_len))
             return false;
+        if(temp_len > ALP_ITF_STATUS_MAX_SIZE)
+            return false;
         action->interface_status.len = (uint8_t) temp_len;
         if(fifo_pop(cmd_fifo, action->interface_status.itf_status, action->interface_status.len) != SUCCESS)
             return false;

@@ -114,7 +114,7 @@ static bool command_from_d7ap(uint8_t* payload, uint8_t len, d7ap_session_result
     alp_interface_status_t d7_status = serialize_session_result_to_alp_interface_status(&result);
     alp_command_t* command = alp_layer_command_alloc(false, false);
     if (command == NULL) {
-        assert(false); // TODO error handling
+        return true;
     }
     
     command->origin_itf_id = ALP_ITF_ID_D7ASP;

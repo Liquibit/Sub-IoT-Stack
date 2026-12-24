@@ -73,6 +73,7 @@ static alp_init_args_t* NGDEF(_init_args);
 
 static uint8_t previous_interface_file_id = 0;
 static bool interface_file_changed = true;
+static bool interface_file_registered = false;
 static alp_interface_config_t session_config_saved;
 static uint8_t alp_data[ALP_PAYLOAD_MAX_SIZE]; // temp buffer statically allocated to prevent runtime stackoverflows
 static uint8_t alp_data2[ALP_QUERY_COMPARE_BODY_MAX_SIZE]; // temp buffer statically allocated to prevent runtime stackoverflows
@@ -93,6 +94,9 @@ static void free_command(alp_command_t* command) {
   memset(command, 0, sizeof (alp_command_t));
   command->is_active = false;
   fifo_init(&command->alp_command_fifo, command->alp_command, ALP_PAYLOAD_MAX_SIZE);
+
+  if (fifo_get_size(&command_fifo) > 0)
+    sched_post_task_prio(&process_async, MIN_PRIORITY, NULL);
 }
 
 void alp_layer_free_commands()
@@ -497,8 +501,9 @@ static alp_status_codes_t process_op_indirect_forward(
         interface_file_changed = false;
         if (previous_interface_file_id != action->indirect_interface_operand.interface_file_id) {
             if (fs_file_stat(action->indirect_interface_operand.interface_file_id) != NULL) {
-                d7ap_fs_unregister_file_modified_callback(previous_interface_file_id);
-                d7ap_fs_register_file_modified_callback(action->indirect_interface_operand.interface_file_id, &interface_file_changed_callback);
+                if (interface_file_registered)
+                    d7ap_fs_unregister_file_modified_callback(previous_interface_file_id);
+                interface_file_registered = d7ap_fs_register_file_modified_callback(action->indirect_interface_operand.interface_file_id, &interface_file_changed_callback);
                 uint32_t length = 1;
                 d7ap_fs_read_file(action->indirect_interface_operand.interface_file_id, 0, itf_id, &length, ROOT_AUTH);
                 previous_interface_file_id = action->indirect_interface_operand.interface_file_id;
@@ -569,7 +574,8 @@ static alp_status_codes_t process_op_status(alp_action_t* action, alp_command_t*
     } else if (!action->ctrl.b7 && action->ctrl.b6) {
         //interface status operation
         memcpy(&command->origin_itf_status, &action->interface_status, sizeof(alp_interface_status_t));
-        command->origin_itf_id = command->origin_itf_status.itf_id; 
+        if (command->origin_itf_id == ALP_ITF_ID_HOST)
+            command->origin_itf_id = command->origin_itf_status.itf_id;
         DPRINT("itf status (%i)", command->origin_itf_status.itf_id);
     } else
         return ALP_STATUS_NOT_YET_IMPLEMENTED;
@@ -660,10 +666,8 @@ static bool forward_command(alp_command_t* command, alp_interface_config_t* itf_
             DPRINT("Forwarding command:");
             DPRINT_DATA(command->alp_command, forwarded_alp_size);
             int expected_response_length = alp_get_expected_response_length(command);
-            if(expected_response_length < 0) {
-                free_command(command);
+            if(expected_response_length < 0)
                 return false;
-            }
             command->forward_itf_id = itf_config->itf_id;
             error_t error = interfaces[i]->send_command(command->alp_command, forwarded_alp_size, expected_response_length, &command->trans_id, itf_config);
             if (command->trans_id == 0)
@@ -940,6 +944,7 @@ static void process_async(void* arg)
                     log_print_error_string("process async: tag is requested but no room (%i) for tag", fifo_get_size(&resp_command->alp_command_fifo));
                     free_command(command);
                     free_command(resp_command);
+                    return;
                 }
 
             }

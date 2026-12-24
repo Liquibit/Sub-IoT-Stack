@@ -183,7 +183,7 @@ error_t fifo_peek(fifo_t* fifo, uint8_t* buffer, uint16_t offset, uint16_t len) 
   // .............
   //     S-len->E
   if(end_idx >= start_idx) {
-    memcpy(buffer, fifo->buffer + start_idx, len);
+    memmove(buffer, fifo->buffer + start_idx, len);
     return SUCCESS;
   }
 
@@ -193,7 +193,7 @@ error_t fifo_peek(fifo_t* fifo, uint8_t* buffer, uint16_t offset, uint16_t len) 
   //      <--p1-->
   uint16_t part1 = fifo->max_size - start_idx;
   // copy first part from start up to the end of the buffer
-  memcpy(buffer,         fifo->buffer + start_idx, part1);
+  memmove(buffer,        fifo->buffer + start_idx, part1);
   // copy remaining (wrapped) bytes from start
   memcpy(buffer + part1, fifo->buffer,             len - part1);
 

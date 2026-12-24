@@ -147,6 +147,9 @@ int d7ap_fs_init_file_on_blockdevice(
     DPRINT("FS init %i, alloc %i", file_id, file_header->allocated_length);
     
     d7ap_fs_file_header_t file_header_big_endian;
+    if (file_header->allocated_length > UINT32_MAX - sizeof(d7ap_fs_file_header_t))
+        return -ENOMEM;
+
     memcpy(&file_header_big_endian, file_header, sizeof (d7ap_fs_file_header_t));
     file_header_big_endian.length = __builtin_bswap32(file_header_big_endian.length);
     file_header_big_endian.allocated_length = __builtin_bswap32(file_header_big_endian.allocated_length);
