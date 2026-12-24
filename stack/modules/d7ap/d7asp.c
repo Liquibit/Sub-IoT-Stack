@@ -117,6 +117,7 @@ static state_t NGDEF(_state) = D7ASP_STATE_STOPPED;
 #define d7asp_state NG(_state)
 
 static void switch_state(state_t new_state);
+static void on_request_completed();
 
 static void mark_current_request_done()
 {
@@ -358,7 +359,8 @@ static void dormant_session_timeout() {
     if(d7asp_state == D7ASP_STATE_IDLE)
       d7asp_state = D7ASP_STATE_PENDING_MASTER;
 
-    schedule_current_session();
+    if(d7asp_state == D7ASP_STATE_PENDING_MASTER)
+      schedule_current_session();
   }
 }
 
@@ -395,7 +397,7 @@ void d7asp_stop()
     timer_cancel_event(&dormant_session_timer);
 }
 
-uint8_t d7asp_master_session_create(d7ap_session_config_t* d7asp_master_session_config) {
+uint8_t d7asp_master_session_create(d7ap_session_config_t* d7asp_master_session_config, uint8_t request_length) {
     // TODO for now we assume only one concurrent session, in the future we should dynamically allocate (or return from pool) a session
 
     if (current_master_session.state != D7ASP_MASTER_SESSION_IDLE)
@@ -406,13 +408,18 @@ uint8_t d7asp_master_session_create(d7ap_session_config_t* d7asp_master_session_
                 ((d7asp_master_session_config->qos.qos_resp_mode == SESSION_RESP_MODE_PREFERRED && current_master_session.config.qos.qos_resp_mode == SESSION_RESP_MODE_PREFERRED) ||
                 (current_master_session.config.addressee.ctrl.id_type == d7asp_master_session_config->addressee.ctrl.id_type && 
                 memcmp(current_master_session.config.addressee.id, d7asp_master_session_config->addressee.id, d7ap_addressee_id_length(d7asp_master_session_config->addressee.ctrl.id_type)) == 0)))
-            return current_master_session.token;
+            return (current_master_session.request_buffer_tail_idx + request_length < MODULE_D7AP_FIFO_COMMAND_BUFFER_SIZE) ? current_master_session.token : 0;
         else
             return 0;
         // TODO create a pending session or a dormant session if TO (DORM_TIMER) !=0
     }
 
     DPRINT("current master session state %d", current_master_session.state);
+
+    if ((request_length >= MODULE_D7AP_FIFO_COMMAND_BUFFER_SIZE) ||
+        (d7asp_master_session_config->qos.qos_resp_mode == SESSION_RESP_MODE_PREFERRED &&
+         !ID_TYPE_IS_BROADCAST(d7asp_master_session_config->addressee.ctrl.id_type)))
+        return 0;
 
 
     init_master_session(&current_master_session);
@@ -463,6 +470,9 @@ error_t d7asp_send_response(uint8_t* payload, uint8_t length)
         DPRINT("Not waiting for a response, discard it");
         return EINVAL;
     }
+
+    if (length > sizeof(current_response_packet->payload))
+        return ESIZE;
 
     current_response_packet->payload_length = length;
     memcpy(current_response_packet->payload, payload, length);
@@ -574,6 +584,8 @@ void d7asp_process_received_response(packet_t* packet, bool extension)
                 (uint8_t[8]) { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, 8);
             memcpy(current_responder_lowest_lb.id, (uint8_t[8]) { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, 8);
             packet_queue_free_packet(packet);
+            if (extension)
+                on_request_completed();
             return;
         }
 
@@ -618,16 +630,9 @@ void d7asp_process_received_response(packet_t* packet, bool extension)
         // stop the current transaction
         // d7atp_stop_transaction(); //TO BE CHECKED THAT COMMENTING THIS OUT HAS NO NEGATIVE EFFECT
     }
-    // switch to the state slave when the D7ATP Dialog Extension Procedure is initiated and all request are handled
-    else if ((extension) && (current_request_id == current_master_session.next_request_id - 1))
-    {
-        DPRINT("Dialog Extension Procedure is initiated, mark the FIFO flush "
-               "completed before switching to a responder state");
-        d7ap_stack_session_completed(current_master_session.token, current_master_session.progress_bitmap,
-                                     current_master_session.success_bitmap, current_master_session.next_request_id - 1);
-        current_master_session.state = D7ASP_MASTER_SESSION_IDLE;
-        switch_state(D7ASP_STATE_SLAVE);
-    }
+    // the D7ATP Dialog Extension Procedure ends the response period: the responder starts a new dialog
+    else if (extension)
+        on_request_completed();
 }
 
 bool d7asp_process_received_packet(packet_t* packet)
@@ -839,11 +844,11 @@ void d7asp_signal_dialog_terminated()
         current_response_packet = NULL;
     }
 
-    if (current_master_session.state == D7ASP_MASTER_SESSION_PENDING_DORMANT_TRIGGERED) {
+    switch_state(D7ASP_STATE_IDLE);
+    // a dormant session is triggered, or a request was queued during the dialog
+    if (current_master_session.state >= D7ASP_MASTER_SESSION_PENDING) {
       switch_state(D7ASP_STATE_PENDING_MASTER);
       schedule_current_session();
-    } else {
-      switch_state(D7ASP_STATE_IDLE);
     }
 
     d7ap_stack_signal_slave_session_terminated();

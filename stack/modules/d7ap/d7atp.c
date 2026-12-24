@@ -75,6 +75,8 @@ static timer_event d7atp_response_period_expired_timer;
 static timer_event d7atp_execution_delay_expired_timer;
 
 static bool ctrl_xoff;
+// the response period ended while the response was waiting for the channel or being sent
+static bool response_period_expired;
 
 typedef enum {
     D7ATP_STATE_STOPPED,
@@ -119,7 +121,8 @@ static void switch_state(state_t new_state)
         break;
     case D7ATP_STATE_SLAVE_TRANSACTION_RESPONSE_PERIOD:
         DPRINT("Switching to D7ATP_STATE_SLAVE_TRANSACTION_RESPONSE_PERIOD");
-        assert(d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_SENDING_RESPONSE);
+        assert(d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_SENDING_RESPONSE ||
+               d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_RECEIVED_REQUEST);
         d7atp_state = new_state;
         break;
     case D7ATP_STATE_IDLE:
@@ -165,6 +168,15 @@ static void response_period_timeout_handler()
     assert(d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_RESPONSE_PERIOD
            || d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_RECEIVED_REQUEST
            || d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_SENDING_RESPONSE);
+
+    if (d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_SENDING_RESPONSE)
+    {
+        response_period_expired = true;
+        return;
+    }
+
+    if (d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_RECEIVED_REQUEST)
+        switch_state(D7ATP_STATE_SLAVE_TRANSACTION_RESPONSE_PERIOD);
 
     current_transaction_id = NO_ACTIVE_REQUEST_ID;
     DPRINT("Transaction is terminated");
@@ -220,6 +232,7 @@ void d7atp_signal_foreground_scan_expired()
 {
     // Reset the transaction Id
     current_transaction_id = NO_ACTIVE_REQUEST_ID;
+    current_Tl_received = 0;
 
     // In case of slave, we can consider that the dialog is terminated
     if (d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_RESPONSE_PERIOD
@@ -318,6 +331,8 @@ error_t d7atp_send_request(uint8_t dialog_id, uint8_t transaction_id, bool is_la
         assert( dialog_id == current_dialog_id);
     }
 
+    current_Tl_received = 0;
+
     if (d7atp_state != D7ATP_STATE_MASTER_TRANSACTION_REQUEST_PERIOD)
         switch_state(D7ATP_STATE_MASTER_TRANSACTION_REQUEST_PERIOD);
 
@@ -391,6 +406,7 @@ send_packet:
 error_t d7atp_send_response(packet_t* packet)
 {
     switch_state(D7ATP_STATE_SLAVE_TRANSACTION_SENDING_RESPONSE);
+    response_period_expired = false;
 
     // modify the request headers and turn this into a response
     d7atp_ctrl_t* d7atp = &(packet->d7atp_ctrl);
@@ -561,6 +577,8 @@ void d7atp_signal_packet_transmitted(packet_t* packet)
             d7anp_stop_foreground_scan();
             terminate_dialog();
         }
+        else if (response_period_expired)
+            response_period_timeout_handler();
     }
     else if (d7atp_state == D7ATP_STATE_IDLE)
         assert(!packet->d7atp_ctrl.ctrl_is_ack_requested); // can only occur in this case
@@ -582,6 +600,13 @@ void d7atp_signal_transmission_failure()
     }
 
     d7asp_signal_transmission_failure();
+
+    if (d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_SENDING_RESPONSE)
+    {
+        switch_state(D7ATP_STATE_SLAVE_TRANSACTION_RESPONSE_PERIOD);
+        if (response_period_expired)
+            response_period_timeout_handler();
+    }
 }
 
 void d7atp_process_received_packet(packet_t* packet)
@@ -676,6 +701,7 @@ void d7atp_process_received_packet(packet_t* packet)
                 Tc += CT_DECOMPRESS(packet->d7atp_te);
 
             // We choose to start the FG scan after the execution delay and the response period so Tl = Tl - Tc - Te
+            stop_dialog_after_tx = false;
             if (current_Tl_received > Tc)
                 current_Tl_received -= Tc;
             else
@@ -749,5 +775,7 @@ void d7atp_process_received_packet(packet_t* packet)
         }
         else if (current_Tl_received == 0)
             terminate_dialog();
+        else
+            switch_state(D7ATP_STATE_SLAVE_TRANSACTION_RESPONSE_PERIOD);
     }
 }

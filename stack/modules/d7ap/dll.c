@@ -1101,7 +1101,13 @@ void dll_tx_frame(packet_t* packet)
         }
     }
 
-    packet_assemble(packet);
+    if (!packet_assemble(packet))
+    {
+        DPRINT("Packet does not fit in a frame");
+        resume_fg_scan = false;
+        d7anp_signal_transmission_failure();
+        return;
+    }
 
     packet->tx_duration = phy_calculate_tx_duration(current_channel_id.channel_header.ch_class,
                                                     current_channel_id.channel_header.ch_coding,

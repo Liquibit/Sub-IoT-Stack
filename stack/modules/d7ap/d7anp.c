@@ -101,6 +101,11 @@ static inline uint8_t get_auth_len(uint8_t nls_method)
         return 0;
     }
 }
+
+uint8_t d7anp_auth_len(packet_t* packet)
+{
+    return packet->d7anp_ctrl.nls_method ? get_auth_len(packet->d7anp_ctrl.nls_method) : 0;
+}
 #endif
 
 static void switch_state(state_t next_state)
@@ -155,6 +160,9 @@ static void schedule_foreground_scan_expired_timer()
     // since this FG scan is started directly from the ISR (transmitted callback), I don't expect a significative delta between now and the transmission time
 
     DPRINT("starting foreground scan expiration timer (%i ticks, now %i)", fg_scan_timeout_ticks, timer_get_counter_value());
+    // the expiration of the previous scan may already be posted, it must not end this one
+    timer_cancel_event(&d7anp_fg_scan_expired_timer);
+
     d7anp_fg_scan_expired_timer.next_event = fg_scan_timeout_ticks;
     error_t rtc = timer_add_event(&d7anp_fg_scan_expired_timer);
     assert(rtc == SUCCESS);
@@ -206,6 +214,11 @@ void start_foreground_scan_after_D7AAdvP(void *arg)
     (void)arg;
 
     DPRINT("start_foreground_scan_after_D7AAdvP");
+
+    // an own request or dialog started meanwhile, the announced frame cannot be received
+    if (d7anp_state != D7ANP_STATE_IDLE)
+        return;
+
     fg_scan_timeout_ticks = FG_SCAN_TIMEOUT;
     d7anp_start_foreground_scan();
 }
@@ -484,6 +497,10 @@ bool d7anp_unsecure_payload(packet_t *packet, uint8_t index)
     payload_len = packet->hw_radio_packet.length - index - CRC_SIZE; // exclude the headers CRC bytes // TODO exclude footers
     auth_len = get_auth_len(nls_method); // the authentication length is given in bytes
 
+    // the frame may be too short to hold the authentication tag
+    if (packet->hw_radio_packet.length < index + CRC_SIZE + auth_len)
+        return false;
+
     /* remove the authentication tag from the payload length if relevant */
     payload_len -= auth_len;
 
@@ -668,9 +685,17 @@ bool d7anp_disassemble_packet_header(packet_t* packet, uint8_t *data_idx)
         }
     }
 
-    // TODO hopping
+    // TODO hopping not yet supported
+    if (packet->d7anp_ctrl.hop_enabled)
+        return false;
 
-#if defined(MODULE_D7AP_NLS_ENABLED)
+#if !defined(MODULE_D7AP_NLS_ENABLED)
+    if (packet->d7anp_ctrl.nls_method != AES_NONE)
+        return false;
+#else
+    if (packet->d7anp_ctrl.nls_method > AES_CCM_32)
+        return false;
+
     if (packet->d7anp_ctrl.nls_method)
     {
         dae_nwl_trusted_node_t *node;
@@ -739,8 +764,6 @@ bool d7anp_disassemble_packet_header(packet_t* packet, uint8_t *data_idx)
                               packet->d7anp_security.key_counter);
     }
 #endif
-
-    assert(!packet->d7anp_ctrl.hop_enabled); // TODO hopping not yet supported
 
     return true;
 }

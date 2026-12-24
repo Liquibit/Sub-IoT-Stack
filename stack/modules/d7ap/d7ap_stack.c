@@ -123,6 +123,8 @@ static void switch_state(state_t new_state)
             {
                 case D7AP_STACK_STATE_STOPPED:
                 case D7AP_STACK_STATE_IDLE:
+                case D7AP_STACK_STATE_RECEIVING:
+                case D7AP_STACK_STATE_WAIT_APP_ANSWER:
                     d7ap_stack_state = new_state;
                     DPRINT("[D7AP] Switching to state D7AP_STACK_STATE_WAIT_APP_ANSWER");
                     break;
@@ -244,8 +246,16 @@ error_t d7ap_stack_send(uint8_t client_id, d7ap_session_config_t* config, uint8_
         return (d7asp_send_response(payload, len));
     }
 
+    // without configuration this is a response, of which the response period has expired
+    if (config == NULL)
+        return EINVAL;
+
+    // the configuration may come from a forward action received over the air
+    if (config->addressee.ctrl.nls_method > AES_CCM_32)
+        return EINVAL;
+
     // Create or return the master session if the current one is compatible with the given session configuration.
-    uint8_t session_token = d7asp_master_session_create(config);
+    uint8_t session_token = d7asp_master_session_create(config, len);
 
     if(session_token == 0)
         return ERETRY;
