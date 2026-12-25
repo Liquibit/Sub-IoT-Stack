@@ -438,11 +438,13 @@ static void execute_state_machine()
 }
 
 /** @Brief Check package counter and crc
- *  @return void
+ *  When the crc is correct, bytes refers to the checked copy of the payload afterwards:
+ *  the UART error callback can clear rx_fifo while the payload is handled, and new bytes then overwrite it.
+ *  @return true when the crc is correct
  */
 static bool verify_payload(fifo_t* bytes, uint8_t* frame_header)
 {
-  static uint8_t payload[RX_BUFFER_SIZE - SERIAL_FRAME_HEADER_SIZE]; // statically allocated so this does not end up on stack
+  static uint8_t payload[UINT8_MAX]; // the length field is one byte, statically allocated so this does not end up on stack
   fifo_peek(bytes, payload, 0, frame_header[SERIAL_FRAME_SIZE]);
 
   //check for missing packages
@@ -468,7 +470,10 @@ static bool verify_payload(fifo_t* bytes, uint8_t* frame_header)
     return false;
   }
   else
+  {
+    fifo_init_filled(bytes, payload, frame_header[SERIAL_FRAME_SIZE], sizeof(payload));
     return true;
+  }
 }
 
 /**
@@ -510,6 +515,7 @@ static void uart_error_callback(uart_error_t error) {
 }
 
 /** @Brief Processes received uart data
+ * The UART error callback can clear rx_fifo, parsed_header and payload_len at any time outside the atomic sections.
  * 1) Search for sync bytes (always)
  * 2) get header size and parse header
  * 3) Wait for correct # of bytes (length present in header)
@@ -521,6 +527,7 @@ static void process_rx_fifo(void *arg)
 {
   if(!parsed_header) 
   {
+    start_atomic();
     if(fifo_get_size(&rx_fifo) > SERIAL_FRAME_HEADER_SIZE) 
     {
         fifo_peek(&rx_fifo, header, 0, SERIAL_FRAME_HEADER_SIZE);
@@ -528,6 +535,7 @@ static void process_rx_fifo(void *arg)
         if(header[0] != SERIAL_FRAME_SYNC_BYTE || header[1] != SERIAL_FRAME_VERSION) 
         {
           fifo_skip(&rx_fifo, 1);
+          end_atomic();
           DPRINT("skip");
           parsed_header = false;
           payload_len = 0;
@@ -538,20 +546,26 @@ static void process_rx_fifo(void *arg)
         parsed_header = true;
         fifo_skip(&rx_fifo, SERIAL_FRAME_HEADER_SIZE);
         payload_len = header[SERIAL_FRAME_SIZE];
+        end_atomic();
         DPRINT("UART RX, payload size = %i", payload_len);
         sched_post_task(&process_rx_fifo);
     }
+    else
+      end_atomic();
   }
   else 
   {
-    if(fifo_get_size(&rx_fifo) < payload_len) {
+    // rx_fifo can be bigger than the current serial packet, init a subview fifo
+    // which is restricted to payload_len so we can't parse past this packet.
+    // This fails as long as the payload is not complete.
+    fifo_t payload_fifo;
+    start_atomic();
+    bool payload_complete = parsed_header && (fifo_init_subview(&payload_fifo, &rx_fifo, 0, payload_len) == SUCCESS);
+    end_atomic();
+    if(!payload_complete) {
       return;
     }
     // payload complete, start parsing
-    // rx_fifo can be bigger than the current serial packet, init a subview fifo
-    // which is restricted to payload_len so we can't parse past this packet.
-    fifo_t payload_fifo;
-    fifo_init_subview(&payload_fifo, &rx_fifo, 0, payload_len);
   
     if(verify_payload(&payload_fifo,header))
     {
@@ -584,7 +598,10 @@ static void process_rx_fifo(void *arg)
         fifo_skip(&payload_fifo, payload_len);
         DPRINT("!!!FRAME TYPE NOT IMPLEMENTED");
       }
-      fifo_skip(&rx_fifo, payload_len - fifo_get_size(&payload_fifo)); // pop parsed bytes from original fifo
+      start_atomic();
+      if(parsed_header) // otherwise the parsed bytes are already cleared
+        fifo_skip(&rx_fifo, payload_len - fifo_get_size(&payload_fifo)); // pop parsed bytes from original fifo
+      end_atomic();
     }
     else 
     {
