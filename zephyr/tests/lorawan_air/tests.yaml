@@ -1,0 +1,14 @@
+common:
+  tags:
+    - sub-iot
+    - lorawan
+  modules:
+    - sub-iot
+    - mbedtls
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim
+tests:
+  sub_iot.lorawan_air: {}
