@@ -10,8 +10,11 @@ This sample uses the `Sub-IoT <../../README.rst>`__ module to send a measurement
 gateways listening on access class 0x01, such as the `gateway <../gateway/README.rst>`__ sample,
 every ``CONFIG_SAMPLE_SENSOR_PUSH_INTERVAL`` seconds. The measurement is the die temperature when
 the board has a ``die-temp0`` alias, and a counter otherwise. It is sent as the content of file 0x40
-in an ALP command, with a request for an acknowledgment. The sample logs the acknowledgments and the
-link budget of the responses.
+in an ALP command, with a request for an acknowledgment. The sample logs whether each push was
+acknowledged.
+
+The first push goes to all the gateways in range. The next ones go to the gateway that received it
+best, until that one no longer answers.
 
 Between the transmissions, the transceiver is in its sleep mode.
 
@@ -26,7 +29,8 @@ Requirements
 ************
 
 * A board whose ``lora0`` devicetree alias is a radio that the `Sub-IoT <../../README.rst>`__ module
-  supports, such as ``b_l072z_lrwan1``, or ``native_sim`` with the emulated transceiver.
+  supports, such as ``b_l072z_lrwan1`` or ``lora_e5_dev_board``, or ``native_sim`` with the emulated
+  transceiver.
 * A DASH7 gateway in range, such as the `gateway <../gateway/README.rst>`__ sample, or a LoRaWAN
   gateway and network server for the LoRaWAN variant.
 
@@ -52,6 +56,21 @@ PSA key slots that the stack uses, so that it fits in the 20 KiB of RAM of the S
 ``overlay-lorawan-loramac-node.conf`` instead for the LoRaMac-node backend, with which the network
 can adapt the data rate of the device.
 
+Low Power
+=========
+
+On ``lora_e5_dev_board``, the sample leaves the switched 3.3 V and 5 V rails off. Build it with
+``overlay-low-power.conf`` to enter the Stop 2 mode of the microcontroller between the transmissions
+(see `Power consumption <../../README.rst#power-consumption>`__). The console and the log are then
+disabled: follow the measurements on the gateway.
+
+.. code-block:: console
+
+   west build -b lora_e5_dev_board modules/lib/sub-iot/zephyr/samples/sensor_push -- -DEXTRA_CONF_FILE=overlay-low-power.conf
+   west flash
+
+A debugger cannot attach in Stop 2, unless it connects while the board is held in reset.
+
 Sample Output
 =============
 
@@ -59,5 +78,4 @@ Sample Output
 
    <inf> sensor_push: DASH7 sensor ready
    <inf> sensor_push: Pushing measurement 0
-   <inf> sensor_push: Response with link budget 75 dB
    <inf> sensor_push: Push with tag 0 acknowledged

@@ -21,7 +21,7 @@ LOG_MODULE_REGISTER(modem, LOG_LEVEL_INF);
 BUILD_ASSERT(IS_ENABLED(CONFIG_SUB_IOT_ALP_SERIAL_INTERFACE),
 	     "The modem needs the zephyr,sub-iot-uart chosen node for the modem interface");
 
-/* Called on the Sub-IoT work queue once the file system is initialized */
+/* Called on the Sub-IoT work queue once the storage of the file system is ready */
 void bootstrap(void *arg)
 {
 	uint8_t uid[D7A_FILE_UID_SIZE];

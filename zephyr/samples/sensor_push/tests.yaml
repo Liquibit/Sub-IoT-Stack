@@ -10,8 +10,7 @@ common:
     - native_sim
     - native_sim/native/64
     - b_l072z_lrwan1
-  integration_platforms:
-    - native_sim
+    - lora_e5_dev_board
   harness: console
   harness_config:
     type: multi_line
@@ -20,8 +19,12 @@ common:
       - "DASH7 sensor ready"
       - "Pushing measurement 0"
 tests:
-  sample.modules.sub_iot.sensor_push: {}
+  sample.modules.sub_iot.sensor_push:
+    integration_platforms:
+      - native_sim
   sample.modules.sub_iot.sensor_push.lorawan:
+    integration_platforms:
+      - native_sim
     modules:
       - sub-iot
       - mbedtls
@@ -48,3 +51,14 @@ tests:
       - b_l072z_lrwan1
     extra_args:
       - EXTRA_CONF_FILE=overlay-lorawan-loramac-node.conf
+  sample.modules.sub_iot.sensor_push.low_power:
+    build_only: true
+    # Other boards may need another system timer to wake from their low power modes
+    platform_exclude:
+      - native_sim
+      - native_sim/native/64
+      - b_l072z_lrwan1
+    integration_platforms:
+      - lora_e5_dev_board
+    extra_args:
+      - EXTRA_CONF_FILE=overlay-low-power.conf

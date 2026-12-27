@@ -197,7 +197,7 @@ static void provision_lorawan_keys(void)
 }
 #endif
 
-/* Called on the Sub-IoT work queue once the file system is initialized */
+/* Called on the Sub-IoT work queue once the storage of the file system is ready */
 void bootstrap(void *arg)
 {
 	static alp_init_args_t alp_init_args = {

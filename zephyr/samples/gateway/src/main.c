@@ -59,7 +59,7 @@ static void command_received(alp_command_t *command, alp_interface_status_t *ori
 	}
 }
 
-/* Called on the Sub-IoT work queue once the file system is initialized */
+/* Called on the Sub-IoT work queue once the storage of the file system is ready */
 void bootstrap(void *arg)
 {
 	static alp_init_args_t alp_init_args = {
