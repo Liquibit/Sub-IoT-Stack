@@ -1,0 +1,28 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Emulated SX1262 transceiver at the other end of the link, next to phy.overlay */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/lora/sx126x.h>
+
+/ {
+	aliases {
+		peer-radio = &peer_radio;
+	};
+};
+
+&spi0 {
+	peer_radio: lora@1 {
+		compatible = "semtech,sx1262";
+		reg = <1>;
+		spi-max-frequency = <DT_FREQ_M(10)>;
+		reset-gpios = <&gpio0 12 GPIO_ACTIVE_LOW>;
+		busy-gpios = <&gpio0 13 GPIO_ACTIVE_HIGH>;
+		dio1-gpios = <&gpio0 14 GPIO_ACTIVE_HIGH>;
+		dio3-tcxo-voltage = <SX126X_DIO3_TCXO_1V8>;
+		tcxo-power-startup-delay-ms = <5>;
+	};
+};

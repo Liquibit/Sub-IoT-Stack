@@ -47,3 +47,88 @@ tests:
       - CONFIG_GPIO_EMUL=y
       # Time the radio finer than the 1 ms of the Sub-IoT timer
       - CONFIG_SYS_CLOCK_TICKS_PER_SEC=10000
+  sub_iot.stack.phy.sx1262:
+    # The SX1262 emulator instead
+    platform_exclude:
+      - b_l072z_lrwan1
+    extra_dtc_overlay_files:
+      - phy_sx1262.overlay
+    extra_configs:
+      - CONFIG_GPIO=y
+      - CONFIG_LORA=y
+      - CONFIG_LORA_MODULE_BACKEND_NATIVE=y
+      - CONFIG_EMUL=y
+      - CONFIG_SPI_EMUL=y
+      - CONFIG_GPIO_EMUL=y
+      # Time the radio finer than the 1 ms of the Sub-IoT timer
+      - CONFIG_SYS_CLOCK_TICKS_PER_SEC=10000
+      # The emulated radio takes a new length during a transmission
+      - CONFIG_LORA_SX126X_NATIVE_LONG_TX=y
+  sub_iot.stack.phy.sx1262.no_long_tx:
+    # The SX1262 sends no more than 255 bytes in a packet
+    platform_exclude:
+      - b_l072z_lrwan1
+    extra_dtc_overlay_files:
+      - phy_sx1262.overlay
+    extra_configs:
+      - CONFIG_GPIO=y
+      - CONFIG_LORA=y
+      - CONFIG_LORA_MODULE_BACKEND_NATIVE=y
+      - CONFIG_EMUL=y
+      - CONFIG_SPI_EMUL=y
+      - CONFIG_GPIO_EMUL=y
+      # Time the radio finer than the 1 ms of the Sub-IoT timer
+      - CONFIG_SYS_CLOCK_TICKS_PER_SEC=10000
+  sub_iot.stack.phy.link_sx1276:
+    # DASH7 on the SX1276, the test plays a device with the SX1262
+    platform_exclude:
+      - b_l072z_lrwan1
+    extra_dtc_overlay_files:
+      - phy.overlay
+      - peer_sx1262.overlay
+    extra_configs:
+      - CONFIG_GPIO=y
+      - CONFIG_LORA=y
+      - CONFIG_LORA_MODULE_BACKEND_NATIVE=y
+      - CONFIG_EMUL=y
+      - CONFIG_SPI_EMUL=y
+      - CONFIG_GPIO_EMUL=y
+      # Time the radio finer than the 1 ms of the Sub-IoT timer
+      - CONFIG_SYS_CLOCK_TICKS_PER_SEC=10000
+      # The emulated SX1262 takes a new length during a transmission
+      - CONFIG_LORA_SX126X_NATIVE_LONG_TX=y
+  sub_iot.stack.phy.link_sx1262:
+    # DASH7 on the SX1262, the test plays a device with the SX1276
+    platform_exclude:
+      - b_l072z_lrwan1
+    extra_dtc_overlay_files:
+      - phy_sx1262.overlay
+      - peer_sx1276.overlay
+    extra_configs:
+      - CONFIG_GPIO=y
+      - CONFIG_LORA=y
+      - CONFIG_LORA_MODULE_BACKEND_NATIVE=y
+      - CONFIG_EMUL=y
+      - CONFIG_SPI_EMUL=y
+      - CONFIG_GPIO_EMUL=y
+      # Time the radio finer than the 1 ms of the Sub-IoT timer
+      - CONFIG_SYS_CLOCK_TICKS_PER_SEC=10000
+      # The emulated radio takes a new length during a transmission
+      - CONFIG_LORA_SX126X_NATIVE_LONG_TX=y
+  sub_iot.stack.phy.link_sx1262.coarse_tick:
+    # The same with the tick of the low power timer of an STM32WL, 5 bytes on air at the high rate
+    platform_exclude:
+      - b_l072z_lrwan1
+    extra_dtc_overlay_files:
+      - phy_sx1262.overlay
+      - peer_sx1276.overlay
+    extra_configs:
+      - CONFIG_GPIO=y
+      - CONFIG_LORA=y
+      - CONFIG_LORA_MODULE_BACKEND_NATIVE=y
+      - CONFIG_EMUL=y
+      - CONFIG_SPI_EMUL=y
+      - CONFIG_GPIO_EMUL=y
+      - CONFIG_SYS_CLOCK_TICKS_PER_SEC=4096
+      # The emulated radio takes a new length during a transmission
+      - CONFIG_LORA_SX126X_NATIVE_LONG_TX=y

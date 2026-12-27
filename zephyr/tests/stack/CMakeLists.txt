@@ -22,6 +22,13 @@ if(CONFIG_SUB_IOT_D7AP)
     ${ZEPHYR_SUB_IOT_MODULE_DIR}/stack/modules/d7ap
     ${ZEPHYR_SUB_IOT_CMAKE_DIR}/platform
   )
+  # The test makes the radio driver refuse transmissions, see src/test_phy.c
+  target_link_options(app PUBLIC -Wl,--wrap=lora_radio_send_async)
+
+  # Two radios, one of each kind
+  if(CONFIG_LORA_SX126X_EMUL AND CONFIG_LORA_SX127X_EMUL)
+    target_sources(app PRIVATE src/test_phy_link.c)
+  endif()
 endif()
 
 if(CONFIG_SUB_IOT_MODEM_INTERFACE)

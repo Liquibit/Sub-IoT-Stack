@@ -4,15 +4,14 @@
  */
 
 /*
- * Tests of the DASH7 physical layer (platform/phy.c) on the emulated SX1276: the timing of
- * the calls that stop the radio, and of the RSSI measurements, frames longer than the radio
- * driver holds, and advertising floods.
+ * Tests of the DASH7 physical layer (platform/phy.c) on an emulated radio, SX1276 or SX1262:
+ * the timing of the calls that stop the radio, and of the RSSI measurements, frames longer than
+ * the radio driver holds, also with a driver that refuses them, and advertising floods.
  */
 
 #include <string.h>
 
 #include <zephyr/drivers/emul.h>
-#include <zephyr/drivers/lora/sx127x_emul.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
@@ -31,13 +30,14 @@
 
 #include "MODULE_D7AP_defs.h"
 #include "common.h"
+#include "radio_emul.h"
 #include "sub_iot_platform.h"
 
 /* Sync word, and preamble of the frames after the first one in a low rate transmission */
 #define SYNC_LEN        2U
 #define FG_PREAMBLE_LEN 4U
 
-static const struct emul *const radio_emul = EMUL_DT_GET(DT_ALIAS(lora0));
+static const struct emul *const radio_emul = EMUL_DT_GET(RADIO_NODE);
 
 /* Frame long enough to stop the radio while it is on air: about 170 ms at 9.6 kbps */
 #define FRAME_LEN 200U
@@ -49,10 +49,10 @@ static const struct emul *const radio_emul = EMUL_DT_GET(DT_ALIAS(lora0));
 #define STOP_CW_MAX_MS 1200
 
 /*
- * RSSI settling time of the low rate class with the default factory settings: start-up of
- * the 10.4 kHz SX127x filter and 8 RSSI samples.
+ * RSSI settling time of the low rate class with the default factory settings: start-up of the
+ * 10.4 kHz SX127x filter and 8 RSSI samples, or of the 23.4 kHz SX126x filter
  */
-#define LO_RATE_RSSI_WAIT_US 831
+#define LO_RATE_RSSI_WAIT_US (RADIO_IS_SX1262 ? 620 : 831)
 
 /*
  * SX127x preamble detector of the low rate class with the default factory settings: on, 3
@@ -180,6 +180,13 @@ static void energy_scan_on_stack(void *arg)
 	call->elapsed_us = elapsed_us(start);
 }
 
+/* The second one starts with the radio awake: its time is not the one the TCXO takes to start */
+static void energy_scan_awake_on_stack(void *arg)
+{
+	energy_scan_on_stack(arg);
+	energy_scan_on_stack(arg);
+}
+
 static void lora_energy_scan_on_stack(void *arg)
 {
 	struct phy_call *call = arg;
@@ -200,6 +207,12 @@ static void free_packet(packet_t *packet)
 static void *phy_setup(void)
 {
 	struct phy_call call = {0};
+
+#if RADIO_IS_SX1262
+	if (RADIO_TX_LEN_LIMITED) {
+		sx126x_emul_set_revision(radio_emul, SX126X_EMUL_REVISION_Z);
+	}
+#endif
 
 	zassert_ok(stack_wait_ready(), "Stack not started");
 	zassert_ok(run_on_stack(phy_init_on_stack, &call));
@@ -227,7 +240,7 @@ ZTEST(sub_iot_phy, test_tx_done)
 
 	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(1)), "Transmission not reported");
 	zassert_equal_ptr(tx_done_packet, call.packet, "Other packet reported");
-	zassert_not_equal(sx127x_emul_get_mode(radio_emul), SX127X_EMUL_MODE_TX);
+	zassert_not_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_TX);
 
 	free_packet(call.packet);
 }
@@ -241,7 +254,7 @@ ZTEST(sub_iot_phy, test_stop_during_tx)
 	zassert_equal(call.err, SUCCESS, "Transmission not started (%d)", call.err);
 	zassert_true(call.elapsed_us < (STOP_TX_MAX_MS * USEC_PER_MSEC), "Radio stopped in %lld us",
 		     call.elapsed_us);
-	zassert_not_equal(sx127x_emul_get_mode(radio_emul), SX127X_EMUL_MODE_TX);
+	zassert_not_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_TX);
 
 	/* The data link layer stops the radio to remove its callback */
 	k_msleep(STOP_TX_MAX_MS);
@@ -260,7 +273,7 @@ ZTEST(sub_iot_phy, test_cw_stop)
 
 	/* Several chunks later, the carrier is still on air */
 	k_msleep(2500);
-	zassert_equal(sx127x_emul_get_mode(radio_emul), SX127X_EMUL_MODE_TX, "No continuous wave");
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_TX, "No continuous wave");
 
 	/* The stack runs its tasks between chunks, so it stops the carrier within one */
 	start = k_cycle_get_64();
@@ -270,7 +283,7 @@ ZTEST(sub_iot_phy, test_cw_stop)
 		     elapsed);
 
 	k_msleep(1);
-	zassert_not_equal(sx127x_emul_get_mode(radio_emul), SX127X_EMUL_MODE_TX,
+	zassert_not_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_TX,
 			  "Continuous wave not stopped");
 	zassert_equal(atomic_get(&tx_count), 0, "Stopped continuous wave reported");
 }
@@ -287,15 +300,15 @@ ZTEST(sub_iot_phy, test_cw_period)
 
 	zassert_true(elapsed >= (2 * USEC_PER_SEC), "Continuous wave ended after %lld us", elapsed);
 	zassert_is_null(tx_done_packet);
-	zassert_not_equal(sx127x_emul_get_mode(radio_emul), SX127X_EMUL_MODE_TX);
+	zassert_not_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_TX);
 }
 
-/* The RSSI is read once the receiver filter settled, as with the Sub-IoT SX127x driver */
+/* The RSSI is read once the receiver has settled, as with the Sub-IoT SX127x driver */
 ZTEST(sub_iot_phy, test_energy_scan_settling)
 {
 	struct phy_call call = {0};
 
-	zassert_ok(run_on_stack(energy_scan_on_stack, &call));
+	zassert_ok(run_on_stack(energy_scan_awake_on_stack, &call));
 	zassert_equal(call.err, SUCCESS, "Energy scan failed (%d)", call.err);
 	zassert_ok(k_sem_take(&rssi_sem, K_NO_WAIT), "RSSI not reported");
 	zassert_not_equal(scan_rssi, HW_RSSI_INVALID, "RSSI not read");
@@ -344,7 +357,7 @@ static void air_cb(const struct emul *target, uint32_t freq_hz, uint32_t bitrate
 static void air_listen(void)
 {
 	memset(&air, 0, sizeof(air));
-	sx127x_emul_set_tx_callback(radio_emul, air_cb, NULL);
+	RADIO_EMUL(set_tx_callback)(radio_emul, air_cb, NULL);
 }
 
 /* Frame to send, and the arguments of the background advertising */
@@ -436,6 +449,11 @@ ZTEST(sub_iot_phy, test_long_fec_frame)
 	static uint8_t expected[2U * (255U + 3U)];
 	size_t len;
 
+	/* It takes a radio that sends more than 255 bytes in a packet */
+	if (RADIO_TX_LEN_LIMITED) {
+		ztest_test_skip();
+	}
+
 	frame.len = 200U;
 	frame.coding = PHY_CODING_FEC_PN9;
 	frame.eta = 0U;
@@ -447,7 +465,7 @@ ZTEST(sub_iot_phy, test_long_fec_frame)
 	zassert_ok(run_on_stack(send_frame_on_stack, NULL));
 	zassert_equal(frame.call.err, SUCCESS, "Transmission not started (%d)", frame.call.err);
 	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(2)), "Transmission not reported");
-	sx127x_emul_set_tx_callback(radio_emul, NULL, NULL);
+	RADIO_EMUL(set_tx_callback)(radio_emul, NULL, NULL);
 	free_packet(frame.call.packet);
 
 	/* Preamble and sync word, then the coded frame */
@@ -460,7 +478,7 @@ ZTEST(sub_iot_phy, test_long_fec_frame)
 	frame.received = NULL;
 	zassert_ok(run_on_stack(start_rx_on_stack, NULL));
 	zassert_equal(frame.call.err, SUCCESS);
-	zassert_ok(sx127x_emul_air_receive(radio_emul, 1U, air.freq_hz, air.bitrate, air.data,
+	zassert_ok(RADIO_EMUL(air_receive)(radio_emul, 1U, air.freq_hz, air.bitrate, air.data,
 					   air.len, -60));
 	zassert_ok(k_sem_take(&rx_sem, K_SECONDS(2)), "Frame not received");
 	zassert_ok(run_on_stack(stop_rx_on_stack, NULL));
@@ -474,6 +492,69 @@ ZTEST(sub_iot_phy, test_long_fec_frame)
 	free_packet(frame.received);
 }
 
+/* Most bytes of a packet the PHY hands over at its start: it has more to send if it does */
+#define TX_START_LEN 255U
+
+/* The radio cannot send packets longer than that */
+static bool tx_len_limited;
+
+int __real_lora_radio_send_async(const struct device *dev, uint8_t *data_buf, uint32_t data_len,
+				 struct k_poll_signal *async);
+int __wrap_lora_radio_send_async(const struct device *dev, uint8_t *data_buf, uint32_t data_len,
+				 struct k_poll_signal *async);
+
+int __wrap_lora_radio_send_async(const struct device *dev, uint8_t *data_buf, uint32_t data_len,
+				 struct k_poll_signal *async)
+{
+	if (tx_len_limited && (data_len == TX_START_LEN)) {
+		return -ENOTSUP;
+	}
+
+	return __real_lora_radio_send_async(dev, data_buf, data_len, async);
+}
+
+/*
+ * The DLL halts if a transmission does not start: one the radio refuses for its length starts,
+ * and ends as a frame lost on air
+ */
+ZTEST(sub_iot_phy, test_long_frame_refused)
+{
+	static const struct {
+		uint16_t len;
+		phy_coding_t coding;
+		uint16_t eta;
+		unsigned int transmissions;
+	} frames[] = {
+		/* A frame of more than 255 coded bytes, and a flood before a short one */
+		{200U, PHY_CODING_FEC_PN9, 0U, 0U},
+		{10U, PHY_CODING_PN9, 500U, 0U},
+		/* The radio still sends the frames that fit */
+		{200U, PHY_CODING_PN9, 0U, 1U},
+	};
+
+	/* The driver of such a radio does it by itself */
+	tx_len_limited = !RADIO_TX_LEN_LIMITED;
+	ARRAY_FOR_EACH_PTR(frames, f) {
+		frame.len = f->len;
+		frame.coding = f->coding;
+		frame.eta = f->eta;
+
+		air_listen();
+		zassert_ok(run_on_stack(send_frame_on_stack, NULL));
+		zassert_equal(frame.call.err, SUCCESS, "Transmission not started (%d)",
+			      frame.call.err);
+		zassert_ok(k_sem_take(&tx_sem, K_SECONDS(1)), "Transmission not reported");
+		zassert_equal_ptr(tx_done_packet, frame.call.packet, "Other packet reported");
+		zassert_equal(air.transmissions, f->transmissions);
+		RADIO_EMUL(set_tx_callback)(radio_emul, NULL, NULL);
+		free_packet(frame.call.packet);
+	}
+
+	zassert_equal(atomic_get(&tx_count), ARRAY_SIZE(frames), "Reported more than once");
+	tx_len_limited = false;
+	frame.eta = 0U;
+}
+
 /* Send a FEC coded frame of frame.len bytes, then receive it: NULL if the receiver drops it */
 static packet_t *fec_frame_round_trip(void)
 {
@@ -484,14 +565,14 @@ static packet_t *fec_frame_round_trip(void)
 	zassert_ok(run_on_stack(send_frame_on_stack, NULL));
 	zassert_equal(frame.call.err, SUCCESS, "Transmission not started (%d)", frame.call.err);
 	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(2)), "Transmission not reported");
-	sx127x_emul_set_tx_callback(radio_emul, NULL, NULL);
+	RADIO_EMUL(set_tx_callback)(radio_emul, NULL, NULL);
 	free_packet(frame.call.packet);
 
 	k_sem_reset(&rx_sem);
 	frame.received = NULL;
 	zassert_ok(run_on_stack(start_rx_on_stack, NULL));
 	zassert_equal(frame.call.err, SUCCESS);
-	zassert_ok(sx127x_emul_air_receive(radio_emul, 1U, air.freq_hz, air.bitrate, air.data,
+	zassert_ok(RADIO_EMUL(air_receive)(radio_emul, 1U, air.freq_hz, air.bitrate, air.data,
 					   air.len, -60));
 	(void)k_sem_take(&rx_sem, K_SECONDS(2));
 	zassert_ok(run_on_stack(stop_rx_on_stack, NULL));
@@ -507,6 +588,11 @@ ZTEST(sub_iot_phy, test_fec_frame_lengths)
 {
 	static const uint16_t lengths[] = {201U, 253U};
 	packet_t *received;
+
+	/* It takes a radio that sends more than 255 bytes in a packet */
+	if (RADIO_TX_LEN_LIMITED) {
+		ztest_test_skip();
+	}
 
 	ARRAY_FOR_EACH(lengths, i) {
 		frame.len = lengths[i];
@@ -532,7 +618,7 @@ static uint8_t mode_after_idle;
 static void idle_then_send_on_stack(void *arg)
 {
 	(void)hw_radio_set_idle();
-	mode_after_idle = sx127x_emul_get_mode(radio_emul);
+	mode_after_idle = RADIO_EMUL(get_mode)(radio_emul);
 	send_on_stack(arg);
 }
 
@@ -572,16 +658,15 @@ ZTEST(sub_iot_phy, test_sleep_after_stack_returns)
 
 	zassert_ok(run_on_stack(idle_then_send_on_stack, &call));
 	zassert_equal(call.err, SUCCESS, "Transmission not started (%d)", call.err);
-	zassert_equal(mode_after_idle, SX127X_EMUL_MODE_STANDBY, "Mode %u after idle",
-		      mode_after_idle);
+	zassert_equal(mode_after_idle, RADIO_MODE_STANDBY, "Mode %u after idle", mode_after_idle);
 	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(1)), "Transmission not reported");
 	free_packet(call.packet);
 
 	/* Asleep once the stack has returned */
 	zassert_ok(run_on_stack(sleep_on_stack, NULL));
-	zassert_equal(sx127x_emul_get_mode(radio_emul), SX127X_EMUL_MODE_STANDBY);
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_STANDBY);
 	stack_flush();
-	zassert_equal(sx127x_emul_get_mode(radio_emul), SX127X_EMUL_MODE_SLEEP);
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_SLEEP);
 }
 
 static struct phy_call posted_call;
@@ -590,7 +675,7 @@ static void posted_send_task(void *arg)
 {
 	ARG_UNUSED(arg);
 
-	mode_after_idle = sx127x_emul_get_mode(radio_emul);
+	mode_after_idle = RADIO_EMUL(get_mode)(radio_emul);
 	send_on_stack(&posted_call);
 }
 
@@ -618,13 +703,12 @@ ZTEST(sub_iot_phy, test_sleep_after_stack_idle)
 	zassert_equal(call.err, SUCCESS, "Timer event not posted (%d)", call.err);
 	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(1)), "Transmission not reported");
 	zassert_equal(posted_call.err, SUCCESS, "Transmission not started (%d)", posted_call.err);
-	zassert_equal(mode_after_idle, SX127X_EMUL_MODE_STANDBY, "Mode %u after idle",
-		      mode_after_idle);
+	zassert_equal(mode_after_idle, RADIO_MODE_STANDBY, "Mode %u after idle", mode_after_idle);
 	free_packet(posted_call.packet);
 
 	zassert_ok(run_on_stack(sleep_on_stack, NULL));
 	stack_flush();
-	zassert_equal(sx127x_emul_get_mode(radio_emul), SX127X_EMUL_MODE_SLEEP);
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_SLEEP);
 }
 
 /* Scans between two updates of the DLL status file */
@@ -638,7 +722,7 @@ static void status_written(uint8_t file_id)
 	ARG_UNUSED(file_id);
 
 	status_writes++;
-	status_write_mode = sx127x_emul_get_mode(radio_emul);
+	status_write_mode = RADIO_EMUL(get_mode)(radio_emul);
 }
 
 /*
@@ -661,8 +745,7 @@ ZTEST(sub_iot_phy, test_status_written_while_receiving)
 	zassert_ok(run_on_stack(set_idle_on_stack, NULL));
 
 	zassert_equal(status_writes, 1U, "%u writes", status_writes);
-	zassert_equal(status_write_mode, SX127X_EMUL_MODE_RX, "Written in mode %u",
-		      status_write_mode);
+	zassert_equal(status_write_mode, RADIO_MODE_RX, "Written in mode %u", status_write_mode);
 }
 
 /*
@@ -680,6 +763,11 @@ ZTEST(sub_iot_phy, test_advertising_flood)
 	size_t last_pos = 0U;
 	size_t len;
 
+	/* It takes a radio that sends more than 255 bytes in a packet */
+	if (RADIO_TX_LEN_LIMITED) {
+		ztest_test_skip();
+	}
+
 	frame.len = 10U;
 	frame.coding = PHY_CODING_PN9;
 	frame.dll_header[0] = 0x11U;
@@ -692,7 +780,7 @@ ZTEST(sub_iot_phy, test_advertising_flood)
 	zassert_ok(run_on_stack(send_frame_on_stack, NULL));
 	zassert_equal(frame.call.err, SUCCESS, "Advertising not started (%d)", frame.call.err);
 	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(3)), "Transmission not reported");
-	sx127x_emul_set_tx_callback(radio_emul, NULL, NULL);
+	RADIO_EMUL(set_tx_callback)(radio_emul, NULL, NULL);
 	free_packet(frame.call.packet);
 	frame.eta = 0U;
 
@@ -757,11 +845,61 @@ static void bg_scan_on_stack(void *arg)
 	frame.call.err = phy_start_background_scan(&config, rx_callback);
 }
 
+/*
+ * A CCA and a background scan see the signal on the channel although they read its level right
+ * after the reception starts, each time and not only the first one: a busy channel is not taken
+ * for a free one, and the scan does not stop before a frame can come
+ */
+ZTEST(sub_iot_phy, test_scan_busy_channel)
+{
+	static uint8_t carrier[800];
+	struct phy_call call = {0};
+
+	/* The channel, from a frame sent on it */
+	air_listen();
+	zassert_ok(run_on_stack(send_on_stack, &call));
+	zassert_equal(call.err, SUCCESS, "Transmission not started (%d)", call.err);
+	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(1)), "Transmission not reported");
+	RADIO_EMUL(set_tx_callback)(radio_emul, NULL, NULL);
+	free_packet(call.packet);
+
+	/* No preamble and no sync word in it, for about 660 ms */
+	memset(carrier, 0xff, sizeof(carrier));
+	frame.coding = PHY_CODING_PN9;
+	zassert_ok(RADIO_EMUL(air_receive)(radio_emul, 1U, air.freq_hz, air.bitrate, carrier,
+					   sizeof(carrier), -60));
+	for (unsigned int i = 0U; i < 8U; i++) {
+		zassert_ok(run_on_stack(energy_scan_on_stack, &call));
+		zassert_ok(k_sem_take(&rssi_sem, K_NO_WAIT), "RSSI not reported");
+		zassert_within(scan_rssi, -60, 1, "%d dBm in energy scan %u", scan_rssi, i);
+
+		zassert_ok(run_on_stack(bg_scan_on_stack, NULL));
+		zassert_equal(frame.call.err, SUCCESS, "Background scan %u stopped", i);
+		zassert_ok(run_on_stack(stop_rx_on_stack, NULL));
+
+		/* With and without the radio going to sleep in between */
+		k_msleep((i % 2U) * 20);
+	}
+
+	/* The channel is free */
+	k_msleep(1000);
+	zassert_ok(run_on_stack(energy_scan_on_stack, &call));
+	zassert_ok(k_sem_take(&rssi_sem, K_NO_WAIT), "RSSI not reported");
+	zassert_true(scan_rssi < -100, "%d dBm on a free channel", scan_rssi);
+	zassert_ok(run_on_stack(bg_scan_on_stack, NULL));
+	zassert_equal(frame.call.err, FAIL, "Background scan not stopped");
+}
+
 /* A background scan in the middle of a FEC coded flood receives one of its frames */
 ZTEST(sub_iot_phy, test_background_scan)
 {
 	hw_radio_packet_t *hw_packet;
 	uint16_t eta;
+
+	/* It takes a radio that sends more than 255 bytes in a packet */
+	if (RADIO_TX_LEN_LIMITED) {
+		ztest_test_skip();
+	}
 
 	frame.len = 10U;
 	frame.coding = PHY_CODING_FEC_PN9;
@@ -773,20 +911,22 @@ ZTEST(sub_iot_phy, test_background_scan)
 	zassert_ok(run_on_stack(send_frame_on_stack, NULL));
 	zassert_equal(frame.call.err, SUCCESS, "Advertising not started (%d)", frame.call.err);
 	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(3)), "Transmission not reported");
-	sx127x_emul_set_tx_callback(radio_emul, NULL, NULL);
+	RADIO_EMUL(set_tx_callback)(radio_emul, NULL, NULL);
 	free_packet(frame.call.packet);
 	frame.eta = 0U;
 	zassert_equal(air.transmissions, 1U);
 
 	k_sem_reset(&rx_sem);
 	frame.received = NULL;
-	zassert_ok(sx127x_emul_air_receive(radio_emul, 1U, air.freq_hz, air.bitrate, air.data,
+	zassert_ok(RADIO_EMUL(air_receive)(radio_emul, 1U, air.freq_hz, air.bitrate, air.data,
 					   air.len, -60));
 	k_msleep(50);
 	zassert_ok(run_on_stack(bg_scan_on_stack, NULL));
 	zassert_equal(frame.call.err, SUCCESS, "Scan not started (%d)", frame.call.err);
+#if !RADIO_IS_SX1262
 	zassert_equal(sx127x_emul_reg_peek(radio_emul, REG_PREAMBLE_DETECT),
 		      LO_RATE_PREAMBLE_DETECT, "Preamble detector not from the factory settings");
+#endif
 	zassert_ok(k_sem_take(&rx_sem, K_SECONDS(1)), "No background frame received");
 
 	zassert_equal(frame.received->type, BACKGROUND_ADV);
