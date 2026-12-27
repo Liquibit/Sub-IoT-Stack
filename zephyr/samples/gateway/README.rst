@@ -18,8 +18,9 @@ The LED of the ``led0`` alias, when present, blinks for every received command.
 Requirements
 ************
 
-* A board with an SX1276 transceiver supported by the native SX127x LoRa driver, as the ``lora0``
-  devicetree alias, such as ``b_l072z_lrwan1``, or ``native_sim`` with the emulated transceiver.
+* A board whose ``lora0`` devicetree alias is a radio that the `Sub-IoT <../../README.rst>`__ module
+  supports, such as ``b_l072z_lrwan1`` or ``lora_e5_dev_board``, or ``native_sim`` with the emulated
+  transceiver.
 
 Building and Running
 ********************
@@ -28,6 +29,10 @@ Building and Running
 
    west build -b b_l072z_lrwan1 modules/lib/sub-iot/zephyr/samples/gateway
    west flash
+
+On the ``lora_e5_dev_board``, the UART to the host is the USB-C port, and the console is LPUART1, on
+pins PC1 (TX) and PC0 (RX). The board has no EEPROM: the file system is kept in RAM and is reset to
+its default content at each boot.
 
 Several ``native_sim`` instances share a simulated radio channel when they are started with the same
 ``--sx127x-air-nodes`` option, each with its own ``--sx127x-air-id``, EEPROM file and entropy

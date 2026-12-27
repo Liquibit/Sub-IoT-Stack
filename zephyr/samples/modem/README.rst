@@ -12,14 +12,16 @@ host sends Application Layer Protocol (ALP) commands over the UART selected by t
 the DASH7 network on the same interface. The command frames use the Sub-IoT serial interface
 protocol, which is supported by the `pyd7a`_ Python library.
 
-The file system of the modem is kept in the EEPROM selected by the ``zephyr,sub-iot-eeprom``
-chosen node.
+The file system of the modem is kept in the EEPROM selected by the ``zephyr,sub-iot-eeprom`` chosen
+node. Without this node, as on the ``lora_e5_dev_board``, it is kept in RAM and is reset to its
+default content at each boot.
 
 Requirements
 ************
 
-* A board with an SX1276 transceiver supported by the native SX127x LoRa driver, as the ``lora0``
-  devicetree alias, such as ``b_l072z_lrwan1``, or ``native_sim`` with the emulated transceiver.
+* A board whose ``lora0`` devicetree alias is a radio that the `Sub-IoT <../../README.rst>`__ module
+  supports, such as ``b_l072z_lrwan1`` or ``lora_e5_dev_board``, or ``native_sim`` with the emulated
+  transceiver.
 * A host application that talks ALP, such as `pyd7a`_.
 
 Building and Running
@@ -29,6 +31,9 @@ Building and Running
 
    west build -b b_l072z_lrwan1 modules/lib/sub-iot/zephyr/samples/modem
    west flash
+
+On ``lora_e5_dev_board``, the modem UART is the USB-C port, and the console is LPUART1, on pins PC1
+(TX) and PC0 (RX).
 
 On ``native_sim``, the modem UART is a pseudo-terminal, whose name is printed at startup:
 

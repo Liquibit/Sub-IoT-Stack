@@ -1,0 +1,17 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * The modem interface uses USART1, which the board connects to its USB-C port,
+ * and the console LPUART1, on pins PC1 (TX) and PC0 (RX).
+ */
+
+/ {
+	chosen {
+		zephyr,console = &lpuart1;
+		zephyr,shell-uart = &lpuart1;
+		zephyr,sub-iot-uart = &usart1;
+	};
+};
