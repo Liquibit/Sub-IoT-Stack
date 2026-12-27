@@ -8,12 +8,11 @@ common:
     - native_sim/native/64
   integration_platforms:
     - native_sim
-  # The tests run the samples, they do not build an application of their own
-  build: false
-  harness: pytest
-  timeout: 120
 tests:
   sub_iot.d7ap_air.push:
+    # Runs the samples
+    build: false
+    harness: pytest
     harness_config:
       pytest_root:
         - "pytest/test_push.py"
@@ -22,3 +21,28 @@ tests:
         path: ../../samples/gateway
       - application: sample.modules.sub_iot.sensor_push
         path: ../../samples/sensor_push
+    timeout: 120
+  # The devices of the mixed test
+  sub_iot.d7ap_air.node_sx1262:
+    build_only: true
+    extra_dtc_overlay_files:
+      - uart.overlay
+      - sx1262.overlay
+    extra_configs:
+      # The emulated radio takes a new length during a transmission
+      - CONFIG_LORA_SX126X_NATIVE_LONG_TX=y
+  sub_iot.d7ap_air.node_sx1276:
+    build_only: true
+    extra_dtc_overlay_files:
+      - uart.overlay
+      - sx1276.overlay
+  sub_iot.d7ap_air.mixed:
+    build: false
+    harness: pytest
+    harness_config:
+      pytest_root:
+        - "pytest/test_mixed.py"
+    required_applications:
+      - application: sub_iot.d7ap_air.node_sx1262
+      - application: sub_iot.d7ap_air.node_sx1276
+    timeout: 240

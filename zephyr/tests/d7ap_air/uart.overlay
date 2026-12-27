@@ -1,0 +1,16 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* The modem interface uses the second pseudo terminal UART */
+
+/ {
+	chosen {
+		zephyr,sub-iot-uart = &uart1;
+	};
+};
+
+&uart1 {
+	status = "okay";
+};
