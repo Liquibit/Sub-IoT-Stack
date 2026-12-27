@@ -199,6 +199,32 @@ devices running bare-metal Sub-IoT are made, in the following ways:
 * The receiver filters are other ones: at low rate, the default factory settings select the one of
   23.4 kHz across both sidebands, where they select 20.8 kHz on the SX127x.
 
+Power consumption
+*****************
+
+The stack puts the transceiver to sleep when it has nothing to send or receive, except within a
+dialog, where the transceiver can wait in standby for the next operation. With ``CONFIG_PM``, the
+microcontroller enters its low power states when it is idle, also while the transceiver receives.
+The scans and receive windows are timed with the system timer, which has to run in these states,
+such as an LPTIM clocked by a 32.768 kHz crystal on an STM32.
+
+How often the transceiver wakes depends on the access profile of the active access class:
+
+* Without a scan, as with the default file system, the transceiver sleeps until the application
+  sends.
+* With a background scan, the transceiver wakes once per scan period, to start up and measure the
+  RSSI, and goes back to sleep when the channel is free.
+* With a foreground scan, as in the `gateway <samples/gateway/README.rst>`__ sample, the transceiver
+  receives all the time.
+
+The serial modem interface (``CONFIG_SUB_IOT_MODEM_INTERFACE``) keeps the microcontroller out of its
+low power states as long as it receives.
+
+A peripheral can lose its settings in a low power state, such as USART1 and USART2 of the STM32WL in
+Stop 2: without ``CONFIG_PM_DEVICE``, a console on one of them stops working.
+
+The `sensor_push <samples/sensor_push/README.rst>`__ sample has a low power configuration.
+
 File system
 ***********
 
