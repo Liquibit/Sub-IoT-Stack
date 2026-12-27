@@ -1258,14 +1258,14 @@ error_t phy_start_rx(channel_id_t *channel, syncword_class_t syncword_class,
 
 	if (radio_configure(channel, syncword_class, false, 0,
 			    settings[channel->channel_header.ch_class].preamble_len, 0) < 0) {
-		state = STATE_IDLE;
+		phy_switch_to_sleep_mode();
 		return FAIL;
 	}
 
 	total_fg++;
 
 	if (radio_start_rx(false) < 0) {
-		state = STATE_IDLE;
+		phy_switch_to_sleep_mode();
 		return FAIL;
 	}
 
@@ -1337,7 +1337,7 @@ error_t phy_start_background_scan(phy_rx_config_t *config, phy_rx_packet_callbac
 			     settings[channel->channel_header.ch_class].preamble_len,
 			     frame_len) < 0) ||
 	    (radio_start_rx(true) < 0)) {
-		state = STATE_IDLE;
+		phy_switch_to_sleep_mode();
 		return FAIL;
 	}
 
@@ -1407,8 +1407,13 @@ static void rx_work_handler(struct k_work *work)
 	hw_packet->rx_meta.crc_status = HW_CRC_UNAVAILABLE;
 
 	if (state == STATE_BG_SCAN) {
-		/* Ends the reception, the frames received since are dropped */
-		phy_switch_to_standby_mode();
+		/*
+		 * Ends the reception, the frames received since are dropped. The upper layer may
+		 * drop this one too: the radio sleeps once the stack is idle, unless the stack
+		 * starts an operation. It stays awake until then.
+		 */
+		radio_keep_awake(true);
+		phy_switch_to_sleep_mode();
 	}
 
 	atomic_clear(&rx_pending);
@@ -1558,7 +1563,7 @@ error_t phy_send_packet_with_advertising(hw_radio_packet_t *packet, phy_tx_confi
 
 	state = STATE_BG_ADV;
 	if (bg_adv_start() < 0) {
-		state = STATE_IDLE;
+		phy_switch_to_sleep_mode();
 		return FAIL;
 	}
 

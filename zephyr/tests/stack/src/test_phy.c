@@ -406,8 +406,12 @@ static void send_frame_on_stack(void *arg)
 	}
 }
 
+/* Mode of the radio while the upper layer handles a frame */
+static uint8_t rx_mode;
+
 static void rx_callback(packet_t *packet)
 {
+	rx_mode = RADIO_EMUL(get_mode)(radio_emul);
 	frame.received = packet;
 	k_sem_give(&rx_sem);
 }
@@ -711,6 +715,43 @@ ZTEST(sub_iot_phy, test_sleep_after_stack_idle)
 	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_SLEEP);
 }
 
+/* Receiver bandwidth of the low rate class in the factory settings file */
+#define LO_RATE_RX_BW_OFFSET 1U
+
+/* Start a reception with a bandwidth that no radio has */
+static void rx_error_on_stack(void *arg)
+{
+	uint8_t saved[sizeof(uint32_t)];
+	uint8_t rx_bw[sizeof(uint32_t)];
+	uint32_t length = sizeof(saved);
+
+	frame.call.err = SUCCESS;
+	if (d7ap_fs_read_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LO_RATE_RX_BW_OFFSET, saved,
+			      &length, ROOT_AUTH) != 0) {
+		return;
+	}
+
+	sys_put_be32(1000000U, rx_bw);
+	(void)d7ap_fs_write_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LO_RATE_RX_BW_OFFSET, rx_bw,
+				 sizeof(rx_bw), ROOT_AUTH);
+	start_rx_on_stack(arg);
+	(void)d7ap_fs_write_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LO_RATE_RX_BW_OFFSET, saved,
+				 sizeof(saved), ROOT_AUTH);
+}
+
+/* The radio does not stay awake for a reception that did not start */
+ZTEST(sub_iot_phy, test_sleep_after_rx_error)
+{
+	frame.coding = PHY_CODING_PN9;
+	zassert_ok(run_on_stack(start_rx_on_stack, NULL));
+	zassert_equal(frame.call.err, SUCCESS);
+
+	zassert_ok(run_on_stack(rx_error_on_stack, NULL));
+	zassert_equal(frame.call.err, FAIL, "Reception started (%d)", frame.call.err);
+	stack_flush();
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_SLEEP);
+}
+
 /* Scans between two updates of the DLL status file */
 #define STATUS_WRITE_PERIOD 100U
 
@@ -916,6 +957,11 @@ ZTEST(sub_iot_phy, test_background_scan)
 	frame.eta = 0U;
 	zassert_equal(air.transmissions, 1U);
 
+	/* The scan starts with the radio asleep, as in the stack */
+	zassert_ok(run_on_stack(sleep_on_stack, NULL));
+	stack_flush();
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_SLEEP);
+
 	k_sem_reset(&rx_sem);
 	frame.received = NULL;
 	zassert_ok(RADIO_EMUL(air_receive)(radio_emul, 1U, air.freq_hz, air.bitrate, air.data,
@@ -938,6 +984,11 @@ ZTEST(sub_iot_phy, test_background_scan)
 	eta = sys_get_be16(&hw_packet->data[2]);
 	zassert_true((eta > 0U) && (eta < 300U), "ETA %u", eta);
 	free_packet(frame.received);
+
+	/* Awake for the upper layer, which drops the frame here, then asleep */
+	zassert_equal(rx_mode, RADIO_MODE_STANDBY, "Mode %u in the callback", rx_mode);
+	stack_flush();
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_SLEEP);
 
 	/* Let the rest of the flood go by */
 	k_msleep(400);

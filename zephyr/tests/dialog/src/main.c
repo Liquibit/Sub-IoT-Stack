@@ -37,6 +37,8 @@
 
 /* Access profile 0, subprofile 0: the device scans all the time */
 #define ACCESS_CLASS 0x01U
+/* Access profile 1 of the default files: a background scan every 768 ticks */
+#define SCAN_ACCESS_CLASS 0x11U
 #define EIRP_DBM     10
 
 /* Control fields of the data link layer, the network layer and the transport layer */
@@ -217,6 +219,19 @@ static void send_own_request(d7ap_session_resp_mode_t mode)
 		      SUCCESS);
 }
 
+/* Task of the Sub-IoT thread: set the access class the device scans with */
+static void access_class_task(void *arg)
+{
+	(void)d7ap_fs_write_dll_conf_active_access_class((uint8_t)POINTER_TO_UINT(arg));
+}
+
+static void set_access_class(uint8_t access_class)
+{
+	zassert_equal(sched_post_task_prio(&access_class_task, MAX_PRIORITY,
+					   UINT_TO_POINTER(access_class)),
+		      SUCCESS);
+}
+
 void bootstrap(void *arg)
 {
 	static alp_init_args_t init_args = {.alp_command_completed_cb = command_completed};
@@ -235,6 +250,7 @@ void bootstrap(void *arg)
 
 	alp_layer_init(&init_args, false);
 	(void)sched_register_task(&own_request_task);
+	(void)sched_register_task(&access_class_task);
 	k_sem_give(&stack_ready);
 }
 
@@ -421,6 +437,41 @@ ZTEST(sub_iot_dialog, test_own_request_during_dialog)
 	check_alive();
 }
 
+static void check_asleep(void)
+{
+	/* Long before the next scan */
+	k_msleep(20);
+	zassert_equal(sx127x_emul_get_mode(radio_emul), SX127X_EMUL_MODE_SLEEP);
+}
+
+/* The radio sleeps until the next background scan, also after a transmission or a failed CCA */
+ZTEST(sub_iot_dialog, test_sleep_between_scans)
+{
+	static uint8_t carrier[800];
+	bool success;
+
+	/* After the continuous scan */
+	set_access_class(SCAN_ACCESS_CLASS);
+	check_asleep();
+
+	send_own_request(SESSION_RESP_MODE_NO);
+	(void)wait_own_request();
+	check_completed();
+	check_asleep();
+
+	/* The channel is busy for about 660 ms, without a sync word */
+	memset(carrier, 0xff, sizeof(carrier));
+	zassert_ok(sx127x_emul_air_receive(radio_emul, 1U, FREQ_HZ, BITRATE, carrier,
+					   sizeof(carrier), -60));
+	send_own_request(SESSION_RESP_MODE_NO);
+	zassert_ok(k_msgq_get(&completions, &success, K_MSEC(600)), "Request not completed");
+	zassert_false(success, "Request sent on a busy channel");
+	check_asleep();
+
+	set_access_class(ACCESS_CLASS);
+	check_alive();
+}
+
 static void *dialog_setup(void)
 {
 	zassert_ok(k_sem_take(&stack_ready, K_SECONDS(10)), "Stack not started");
@@ -439,4 +490,13 @@ static void dialog_before(void *fixture)
 	k_msgq_purge(&completions);
 }
 
-ZTEST_SUITE(sub_iot_dialog, NULL, dialog_setup, dialog_before, NULL, NULL);
+static void dialog_after(void *fixture)
+{
+	ARG_UNUSED(fixture);
+
+	/* In case a test failed with the other access class */
+	(void)sched_post_task_prio(&access_class_task, MAX_PRIORITY, UINT_TO_POINTER(ACCESS_CLASS));
+	k_msleep(10);
+}
+
+ZTEST_SUITE(sub_iot_dialog, NULL, dialog_setup, dialog_before, dialog_after, NULL);
