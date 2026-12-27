@@ -835,6 +835,9 @@ void dll_execute_scan_automation()
         }
         DPRINT("E_CCA %i", E_CCA);
 
+        // A dialog can end with a transmission or a failed CCA, which leave the radio in standby or receiving
+        hw_radio_set_idle();
+
         // If TSCHED > 0, an independent scheduler is set to generate regular scan start events at TSCHED rate.
         DPRINT("Perform a dll background scan at the end of TSCHED (%d ticks)", tsched);
         dll_background_scan_timer.next_event = tsched;
