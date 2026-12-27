@@ -782,7 +782,12 @@ static int radio_configure(const channel_id_t *channel, syncword_class_t syncwor
 	config.preamble_detect_len = cls->preamble_detect_len;
 	/* The SX127x register, for which the factory settings are made, holds 5 bits */
 	config.preamble_detect_tol = MIN(cls->preamble_detect_tol, PREAMBLE_DETECT_TOL_MAX);
-	config.tx_power = CLAMP(eirp - gain_offset, EIRP_MIN, EIRP_MAX);
+	/*
+	 * A reception does not use it. It keeps the last one, so that the driver does not write
+	 * the power settings again between each reception and transmission.
+	 */
+	config.tx_power = tx ? CLAMP(eirp - gain_offset, EIRP_MIN, EIRP_MAX)
+			     : radio_config.tx_power;
 	config.tx = tx;
 	config.whitening = false;
 	config.packet_crc_disable = true;
