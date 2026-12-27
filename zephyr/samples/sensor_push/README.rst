@@ -25,8 +25,8 @@ network server.
 Requirements
 ************
 
-* A board with an SX1276 transceiver supported by the native SX127x LoRa driver, as the ``lora0``
-  devicetree alias, such as ``b_l072z_lrwan1``, or ``native_sim`` with the emulated transceiver.
+* A board whose ``lora0`` devicetree alias is a radio that the `Sub-IoT <../../README.rst>`__ module
+  supports, such as ``b_l072z_lrwan1``, or ``native_sim`` with the emulated transceiver.
 * A DASH7 gateway in range, such as the `gateway <../gateway/README.rst>`__ sample, or a LoRaWAN
   gateway and network server for the LoRaWAN variant.
 

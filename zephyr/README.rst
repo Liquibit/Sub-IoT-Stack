@@ -76,9 +76,17 @@ the `LoRa driver
 <https://docs.zephyrproject.org/latest/services/connectivity/lora_lorawan/index.html>`__ of the
 radio with the ``lora0`` devicetree alias. The driver must support frames whose length the caller
 decodes (``CONFIG_LORA_HAS_GFSK_PACKET_LEN_CB``), frames streamed while they are sent and received
-(``CONFIG_LORA_HAS_GFSK_STREAM``) and RSSI measurements (``CONFIG_LORA_HAS_RSSI``), as the native
-SX127x driver does (``CONFIG_LORA_MODULE_BACKEND_NATIVE``). The native SX126x driver does not stream
-GFSK frames yet, so boards with an SX126x radio have no D7AP interface.
+(``CONFIG_LORA_HAS_GFSK_STREAM``) and RSSI measurements (``CONFIG_LORA_HAS_RSSI``). These native
+LoRa drivers (``CONFIG_LORA_MODULE_BACKEND_NATIVE``) do:
+
+* The SX127x driver, for the SX1276 and SX1278, such as in the CMWX1ZZABZ module of the
+  ``b_l072z_lrwan1``.
+* The SX126x driver, for the radio of the STM32WL, such as in the LoRa-E5 module of the
+  ``lora_e5_dev_board``, and for the discrete SX1261, SX1262, SX1268 and LLCC68. See `STM32WL and
+  SX126x radios`_ for their limits.
+
+DASH7 has been run on boards with an SX1276 and on the LoRa-E5 module, whose STM32WLE5 is of silicon
+revision Y. With a discrete SX126x radio, it has only been run in simulation.
 
 The physical layer codes the frames in software, as D7A specifies them: the PN9 whitening and
 the optional FEC cover the whole frame, length byte included, and the CRC is computed by the
@@ -114,8 +122,9 @@ detectors, receiver bandwidths and transmit gain offset come from the factory se
   physical layer sends it in chunks of one second from the work queue, so the stack stops it within
   a second and the watchdog is fed in between. The carrier drops for the time the driver takes to
   restart it between two chunks.
-* The RSSI is read once the receiver had the start-up time of its SX127x filter and 8 RSSI samples
-  to settle, as with the Sub-IoT driver.
+* The SX127x driver waits for the start-up time of the receiver filter and 8 RSSI samples before it
+  reads the RSSI, as the Sub-IoT driver does, see ``lora_rssi()``. The SX126x driver waits until the
+  radio reports a level, 0.7 ms at low rate with the default factory settings.
 * The LoRa drivers wait for the TCXO start-up time of the devicetree each time the radio wakes,
   where the Sub-IoT driver switches the TCXO off when the radio sleeps and on again when it wakes,
   but never waits for it. The physical layer keeps the radio in standby, its TCXO running, with
@@ -128,10 +137,10 @@ detectors, receiver bandwidths and transmit gain offset come from the factory se
   time.
 * A foreground scan for a frame that background frames announce starts earlier by
   ``CONFIG_SUB_IOT_D7AP_FG_SCAN_STARTUP_MS`` and the TCXO start-up time: 3 ticks by default without
-  a TCXO start-up time, as with Sub-IoT, and 8 with the 5 ms of a CMWX1ZZABZ module. A background
-  frame announcing less time than that is dropped, so such a receiver follows fewer of the last
-  frames of a flood than a Sub-IoT device. Advertising floods last as long as with Sub-IoT, without
-  the TCXO start-up time.
+  a TCXO start-up time, as with Sub-IoT, and 8 with the 5 ms that the devicetree gives the
+  CMWX1ZZABZ and LoRa-E5 modules. A background frame announcing less time than that is dropped, so
+  such a receiver follows fewer of the last frames of a flood than a Sub-IoT device. Advertising
+  floods last as long as with Sub-IoT, without the TCXO start-up time.
 * The DLL status file, stored in EEPROM once every 100 scans, is written after the receiver is
   started. A device running the Sub-IoT driver writes it before, which takes more than 13 ms on an
   STM32L0, and misses the responses that start meanwhile. A responder which decodes a frame while it
@@ -168,6 +177,27 @@ The unique identifier of the device, used as its D7A address, is read with the `
 <https://docs.zephyrproject.org/latest/hardware/peripherals/hwinfo.html>`__ API. On STM32, it is the
 same identifier as with the bare-metal Sub-IoT platforms, so devices keep their address when their
 firmware moves to Zephyr.
+
+STM32WL and SX126x radios
+=========================
+
+The radio of the STM32WL and the discrete SX126x radios differ from the SX127x, for which D7A
+devices running bare-metal Sub-IoT are made, in the following ways:
+
+* Silicon revision Z cannot send more than 255 bytes in one packet, preamble and sync word not
+  included; revision Y can. The LoRa driver refuses longer transmissions on revision Z, and with a
+  discrete radio unless ``CONFIG_LORA_SX126X_NATIVE_LONG_TX`` is enabled, which is not verified on
+  these radios. This concerns advertising floods, which precede the requests to devices that scan in
+  the background, from about 0.2 s at low rate on, and FEC coded frames of more than 124 bytes
+  before coding. Nothing is sent then: the physical layer logs an error and reports the frame to the
+  stack as it reports one lost on air. A request that asks for a response gets none, and one that
+  does not is reported as successful. Reception has no such limit. The revision is in the ``REV_ID``
+  field of the ``DBGMCU_IDCODE`` register: 0x1001 for revision Z, 0x1003 for revision Y, or 0x1002
+  according to older errata sheets.
+* The preamble detector has to be shorter than the sync word, so it detects 1 byte of the preamble,
+  where the default factory settings ask for 3 at low rate. It has no tolerance setting.
+* The receiver filters are other ones: at low rate, the default factory settings select the one of
+  23.4 kHz across both sidebands, where they select 20.8 kHz on the SX127x.
 
 File system
 ***********
@@ -262,8 +292,12 @@ Simulation
 
 On ``native_sim``, an emulator of the SX1276 (``CONFIG_LORA_SX127X_EMUL``) replaces the transceiver,
 driven by the native SX127x driver. It models the registers, the FIFO, the DIO lines and the airtime
-of the packets. Several native_sim processes communicate over a simulated radio channel
-(``CONFIG_LORA_SX127X_EMUL_AIR_NATIVE``), configured with the following command line options:
+of the packets. An emulator of the SX1262 (``CONFIG_LORA_SX126X_EMUL``) takes its place when the
+``lora0`` alias is a ``semtech,sx1262`` node.
+
+Several native_sim processes, with either radio, communicate over a simulated radio channel
+(``CONFIG_LORA_SX127X_EMUL_AIR_NATIVE`` and ``CONFIG_LORA_SX126X_EMUL_AIR_NATIVE``), configured with
+the following command line options:
 
 ``--sx127x-air-nodes=<count>``
    Number of processes sharing the channel.
