@@ -204,10 +204,10 @@ menuconfig SUB_IOT_D7AP
 	  DASH7 Alliance Protocol (D7A) stack and ALP interface. The DASH7
 	  frames are sent and received in GFSK mode by the LoRa driver of the
 	  radio with alias lora0, which must support variable length frames
-	  with a length callback, streamed frames and RSSI measurements, as
-	  the native SX127x driver does. It cannot be enabled together with
-	  LoRaWAN: both use the radio, and the LoRaWAN API cannot stop a join
-	  or an uplink in progress when switching to DASH7.
+	  with a length callback, streamed frames and RSSI measurements. It
+	  cannot be enabled together with LoRaWAN: both use the radio, and the
+	  LoRaWAN API cannot stop a join or an uplink in progress when
+	  switching to DASH7.
 
 if SUB_IOT_D7AP
 
@@ -252,10 +252,10 @@ config SUB_IOT_D7AP_FG_SCAN_STARTUP_MS
 	  starts this much earlier, the TCXO start-up time included, and an
 	  advertising flood lasts this much longer, without it. The default
 	  gives the 3 timer ticks of the Sub-IoT stack, with which advertising
-	  floods last as long as those of devices running it; the 5 ms TCXO
-	  start-up time of a CMWX1ZZABZ module makes scans start 8 ticks
-	  early. It is about 1 ms on an STM32L072 at 32 MHz with an SX1276 on
-	  an 8 MHz SPI bus.
+	  floods last as long as those of devices running it. A TCXO start-up
+	  time of 5 ms makes scans start 8 ticks early. The time to cover
+	  depends on the radio, its driver and its bus: it is about 1 ms on
+	  an STM32L072 at 32 MHz with an SX1276 on an 8 MHz SPI bus.
 
 config SUB_IOT_D7AP_TX_POWER_MAX
 	int "Highest transmit power, in dBm"
@@ -263,10 +263,11 @@ config SUB_IOT_D7AP_TX_POWER_MAX
 	default 20
 	help
 	  The physical layer transmits at the EIRP an access profile asks for,
-	  less the antenna gain of the factory settings, up to this power. The
-	  Sub-IoT SX127x driver goes up to 20 dBm on platforms that use the
-	  PA_BOOST output of the radio, and up to 15 dBm on the others, such
-	  as its B-L072Z-LRWAN1 platform.
+	  less the antenna gain of the factory settings, up to this power. Set
+	  it to what the radio, its power amplifier output and the antenna of
+	  the board allow. The platforms of the Sub-IoT stack go up to 20 dBm
+	  with the PA_BOOST output of an SX127x, and up to 15 dBm with its RFO
+	  output, as on the B-L072Z-LRWAN1.
 
 config SUB_IOT_D7AP_NLS
 	bool "Network layer security"

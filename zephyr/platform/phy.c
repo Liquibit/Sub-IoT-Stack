@@ -99,13 +99,13 @@ static const uint16_t sync_words[2][4] = {
 	{0x0b67, 0x0000, 0x192f, 0x0b67},
 };
 
-/* Largest preamble detector tolerance of the SX127x */
+/* Largest preamble detector tolerance: Sub-IoT writes the factory setting to a 5-bit field */
 #define PREAMBLE_DETECT_TOL_MAX 31U
 
 /* RssiSmoothing value of the default factory settings, 8 samples */
 #define RSSI_SMOOTHING_DEFAULT 2U
 
-/* Lowest transmit power of the SX127x, which the stack was tuned for, and the highest set */
+/* Lowest transmit power of the Sub-IoT drivers, which the stack was tuned for, and the highest */
 #define EIRP_MIN (-5)
 #define EIRP_MAX CONFIG_SUB_IOT_D7AP_TX_POWER_MAX
 
@@ -132,7 +132,7 @@ enum phy_state {
 struct class_settings {
 	uint32_t bitrate;
 	uint32_t fdev;
-	/* Single-sideband receiver bandwidth, as the SX127x RxBw */
+	/* Receiver bandwidth on one sideband */
 	uint32_t rx_bw;
 	uint8_t preamble_len;
 	/* Preamble bytes the receiver detects, and the chip errors it tolerates in them */
@@ -169,7 +169,7 @@ static bool radio_configured;
 
 static struct class_settings settings[4];
 static int8_t gain_offset;
-/* RSSI offset of the factory settings, in dB, which Sub-IoT has the SX127x add */
+/* RSSI offset of the factory settings, in dB, which Sub-IoT has the radio add */
 static int8_t rssi_offset;
 
 /* Reception statistics written to the DLL status file */
@@ -586,10 +586,11 @@ static void rx_drain_cb(const struct device *dev, const uint8_t *data, size_t le
 
 /*
  * Receiver bandwidth across both sidebands. The factory settings hold the
- * single-sideband bandwidth the stack needs, slightly above the closest
- * SX127x filter the Sub-IoT driver picked, while the LoRa drivers take the
- * narrowest filter at least as wide. A tolerance of 1/32 makes them pick the
- * same filters for the default settings.
+ * single-sideband bandwidth the stack needs. The Sub-IoT driver picks the
+ * closest filter of the radio, which can be slightly narrower, while the LoRa
+ * drivers take the narrowest filter at least as wide as asked for. With a
+ * tolerance of 1/32, they pick the filters of the Sub-IoT driver for the
+ * default settings on an SX127x.
  */
 static uint32_t rx_bandwidth(uint32_t rx_bw)
 {
@@ -780,7 +781,6 @@ static int radio_configure(const channel_id_t *channel, syncword_class_t syncwor
 	config.sync_word_len = SYNC_WORD_LEN;
 	config.preamble_len = MIN(preamble_len, LORA_GFSK_PREAMBLE_MAX);
 	config.preamble_detect_len = cls->preamble_detect_len;
-	/* The SX127x register, for which the factory settings are made, holds 5 bits */
 	config.preamble_detect_tol = MIN(cls->preamble_detect_tol, PREAMBLE_DETECT_TOL_MAX);
 	/*
 	 * A reception does not use it. It keeps the last one, so that the driver does not write
@@ -962,6 +962,20 @@ static int16_t radio_read_rssi(void)
 	return rssi + rssi_offset;
 }
 
+/* Have tx_done_handler() run once tx_signal is raised */
+static void radio_watch_tx(void)
+{
+	tx_in_flight = true;
+	tx_event = (struct k_poll_event)K_POLL_EVENT_INITIALIZER(
+		K_POLL_TYPE_SIGNAL, K_POLL_MODE_NOTIFY_ONLY, &tx_signal);
+
+	/*
+	 * Fails when the completion work of an earlier transmission is queued
+	 * already: that run then waits for this transmission.
+	 */
+	(void)k_work_poll_submit_to_queue(&sub_iot_work_q, &tx_done_work, &tx_event, 1, K_FOREVER);
+}
+
 /* Send the bytes of tx_stream, after tx_stream_start() */
 static int radio_send(void)
 {
@@ -979,15 +993,30 @@ static int radio_send(void)
 		return err;
 	}
 
-	tx_in_flight = true;
-	tx_event = (struct k_poll_event)K_POLL_EVENT_INITIALIZER(
-		K_POLL_TYPE_SIGNAL, K_POLL_MODE_NOTIFY_ONLY, &tx_signal);
+	radio_watch_tx();
 
-	/*
-	 * Fails when the completion work of an earlier transmission is queued
-	 * already: that run then waits for this transmission.
-	 */
-	(void)k_work_poll_submit_to_queue(&sub_iot_work_q, &tx_done_work, &tx_event, 1, K_FOREVER);
+	return 0;
+}
+
+/*
+ * Send a frame of the data link layer, with the flood before it if any. Some
+ * radios cannot send more than 255 bytes in one packet: their driver refuses a
+ * longer transmission with -ENOTSUP, before anything is on air. The data link
+ * layer asserts that a transmission starts, and only expects its end. So a
+ * refused one ends as one that fails later does, from the work queue: see
+ * tx_done_handler().
+ */
+static int radio_send_frame(void)
+{
+	int err;
+
+	err = radio_send();
+	if (err != -ENOTSUP) {
+		return err;
+	}
+
+	(void)k_poll_signal_raise(&tx_signal, err);
+	radio_watch_tx();
 
 	return 0;
 }
@@ -1056,9 +1085,9 @@ static void fact_settings_file_change_callback(uint8_t file_id)
 	}
 
 	/*
-	 * Sub-IoT writes the RSSI offset to the RssiOffset field of the SX127x,
-	 * 5 bits in two's complement, which the radio adds to the RSSI: add it
-	 * here instead.
+	 * Sub-IoT writes the RSSI offset to a field of the radio, 5 bits in
+	 * two's complement, which the radio adds to the RSSI: add it here
+	 * instead.
 	 */
 	rssi_offset = (int8_t)sign_extend(data[47] & 0x1FU, 4);
 
@@ -1441,7 +1470,7 @@ error_t phy_send_packet(hw_radio_packet_t *packet, phy_tx_config_t *config,
 	sub_iot_phy_coder_init(&tx_stream.coder, packet->data, packet->length,
 			       is_fec(&config->channel_id));
 	tx_stream_start(TX_MODE_FRAME);
-	if (radio_send() < 0) {
+	if (radio_send_frame() < 0) {
 		phy_switch_to_sleep_mode();
 		return FAIL;
 	}
@@ -1475,7 +1504,7 @@ static int bg_adv_start(void)
 	eta = bg_adv_eta(tx_stream.on_air + bg_frame_coded_len(channel));
 	if (eta >= 1) {
 		tx_stream_bg_frame((uint16_t)MIN(eta, UINT16_MAX));
-		return radio_send();
+		return radio_send_frame();
 	}
 
 	if ((int32_t)(bg_adv.fg_start - tx_stream.start) > 0) {
@@ -1492,7 +1521,7 @@ static int bg_adv_start(void)
 			       is_fec(channel));
 	tx_stream_start(TX_MODE_FRAME);
 
-	return radio_send();
+	return radio_send_frame();
 }
 
 error_t phy_send_packet_with_advertising(hw_radio_packet_t *packet, phy_tx_config_t *config,
