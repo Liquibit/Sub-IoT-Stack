@@ -102,6 +102,9 @@ static const uint16_t sync_words[2][4] = {
 /* Largest preamble detector tolerance of the SX127x */
 #define PREAMBLE_DETECT_TOL_MAX 31U
 
+/* RssiSmoothing value of the default factory settings, 8 samples */
+#define RSSI_SMOOTHING_DEFAULT 2U
+
 /* Lowest transmit power of the SX127x, which the stack was tuned for, and the highest set */
 #define EIRP_MIN (-5)
 #define EIRP_MAX CONFIG_SUB_IOT_D7AP_TX_POWER_MAX
@@ -131,8 +134,6 @@ struct class_settings {
 	uint32_t fdev;
 	/* Single-sideband receiver bandwidth, as the SX127x RxBw */
 	uint32_t rx_bw;
-	/* Time the RSSI takes to be valid once the receiver is on, in microseconds */
-	uint16_t rssi_wait_us;
 	uint8_t preamble_len;
 	/* Preamble bytes the receiver detects, and the chip errors it tolerates in them */
 	uint8_t preamble_detect_len;
@@ -595,52 +596,6 @@ static uint32_t rx_bandwidth(uint32_t rx_bw)
 	return 2U * (rx_bw - (rx_bw / 32U));
 }
 
-/*
- * Start-up times of the SX127x receiver, in microseconds with a 5% margin, per
- * FSK filter from the widest (250 kHz) to the narrowest (2.6 kHz), as used by
- * the Sub-IoT SX127x driver.
- */
-static const uint16_t rx_startup_us[] = {
-	66,  78,  89,  105, 88,  126,  125,  151,  177,  226,  277,
-	329, 427, 529, 631, 831, 1033, 1239, 1638, 2037, 2447,
-};
-
-#define SX127X_FXOSC_HZ 32000000U
-
-/* RSSI samples averaged by the SX127x, its default smoothing */
-#define RSSI_SAMPLES           8U
-/* RssiSmoothing value of the factory settings for those 8 samples */
-#define RSSI_SMOOTHING_DEFAULT 2U
-
-/*
- * Time the RSSI takes to be valid once the receiver is on: the start-up time
- * of the filter, then the RSSI samples, which take 1 / (4 * RxBw) each. The
- * SX127x driver is the only LoRa driver with the features the PHY needs, so
- * the filter is the SX127x one closest to the single-sideband bandwidth, as
- * the Sub-IoT SX127x driver chose it.
- */
-static uint16_t rssi_wait_us(uint32_t rx_bw)
-{
-	uint32_t best_diff = UINT32_MAX;
-	uint32_t best_khz = 1U;
-	size_t best = 0;
-
-	for (uint32_t e = 1U; e < 8U; e++) {
-		for (uint32_t mant = 16U; mant <= 24U; mant += 4U) {
-			uint32_t bw = SX127X_FXOSC_HZ / (mant * BIT(e + 2U));
-			uint32_t diff = (bw > rx_bw) ? (bw - rx_bw) : (rx_bw - bw);
-
-			if (diff < best_diff) {
-				best_diff = diff;
-				best = ((e - 1U) * 3U) + ((mant - 16U) / 4U);
-				best_khz = bw / 1000U;
-			}
-		}
-	}
-
-	return rx_startup_us[best] + ((RSSI_SAMPLES * 1000U) / (4U * best_khz));
-}
-
 /* Coded length of a background frame */
 static size_t bg_frame_coded_len(const channel_id_t *channel)
 {
@@ -984,14 +939,14 @@ static int radio_start_rx(bool bg_scan)
 	return 0;
 }
 
-/* Signal strength on the channel the radio receives on */
-static int16_t radio_read_rssi(const channel_id_t *channel)
+/*
+ * Signal strength on the channel the radio receives on, right after the reception has started. The
+ * driver waits until the receiver has settled, see lora_rssi().
+ */
+static int16_t radio_read_rssi(void)
 {
 	int16_t rssi = HW_RSSI_INVALID;
 	int err;
-
-	/* Let the receiver settle, the RSSI is not valid right away */
-	k_busy_wait(settings[channel->channel_header.ch_class].rssi_wait_us);
 
 	err = lora_rssi(radio, &rssi);
 	if (err < 0) {
@@ -1092,8 +1047,7 @@ static void fact_settings_file_change_callback(uint8_t file_id)
 	 * does.
 	 */
 	if (data[46] != RSSI_SMOOTHING_DEFAULT) {
-		LOG_WRN("RSSI smoothing %u not supported, the radio averages %u samples", data[46],
-			RSSI_SAMPLES);
+		LOG_WRN("RSSI smoothing %u not supported", data[46]);
 	}
 
 	/*
@@ -1102,10 +1056,6 @@ static void fact_settings_file_change_callback(uint8_t file_id)
 	 * here instead.
 	 */
 	rssi_offset = (int8_t)sign_extend(data[47] & 0x1FU, 4);
-
-	for (size_t i = 0; i < ARRAY_SIZE(settings); i++) {
-		settings[i].rssi_wait_us = rssi_wait_us(settings[i].rx_bw);
-	}
 
 	/* Apply them at the next configuration */
 	radio_configured = false;
@@ -1321,7 +1271,7 @@ error_t phy_start_energy_scan(channel_id_t *channel, rssi_valid_callback_t rssi_
 	if ((radio_configure(channel, current_syncword_class, false, 0,
 			     settings[channel->channel_header.ch_class].preamble_len, 0) == 0) &&
 	    (radio_start_rx(false) == 0)) {
-		rssi = radio_read_rssi(channel);
+		rssi = radio_read_rssi();
 		radio_stop();
 	}
 
@@ -1361,7 +1311,7 @@ error_t phy_start_background_scan(phy_rx_config_t *config, phy_rx_packet_callbac
 	total_bg++;
 
 	/* Stop right away when there is no signal on the channel */
-	rssi = radio_read_rssi(channel);
+	rssi = radio_read_rssi();
 	if (rssi <= config->rssi_thr) {
 		LOG_DBG("RSSI %d dBm below %d dBm, scan stopped", rssi, config->rssi_thr);
 		phy_switch_to_sleep_mode();
