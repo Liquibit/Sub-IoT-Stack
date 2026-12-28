@@ -331,72 +331,109 @@ int d7ap_fs_read_nwl_security_key(uint8_t *buffer)
     return d7ap_fs_read_file(D7A_FILE_NWL_SECURITY_KEY, 0, buffer, &length, ROOT_AUTH);
 }
 
+/*
+ * The structs hold padding, which the files do not: a key counter (1 byte), then a frame counter
+ * (4 bytes, most significant one first).
+ */
+static void write_counters(uint8_t *data, uint8_t key_counter, uint32_t frame_counter)
+{
+  data[0] = key_counter;
+  data[1] = (uint8_t)(frame_counter >> 24);
+  data[2] = (uint8_t)(frame_counter >> 16);
+  data[3] = (uint8_t)(frame_counter >> 8);
+  data[4] = (uint8_t)frame_counter;
+}
+
+static uint32_t read_frame_counter(const uint8_t *data)
+{
+  return ((uint32_t)data[1] << 24) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 8) | data[4];
+}
+
 int d7ap_fs_read_nwl_security(dae_nwl_security_t *nwl_security)
 {
-  int rtc;
+  uint8_t data[D7A_FILE_NWL_SECURITY_SIZE] = { 0 };
   uint32_t length = D7A_FILE_NWL_SECURITY_SIZE;
 
-  rtc = d7ap_fs_read_file(D7A_FILE_NWL_SECURITY, 0, (uint8_t*)nwl_security, &length, ROOT_AUTH);
-  if (rtc == 0)
-    nwl_security->frame_counter = (uint32_t)__builtin_bswap32(nwl_security->frame_counter); // correct endianess
+  int rtc = d7ap_fs_read_file(D7A_FILE_NWL_SECURITY, 0, data, &length, ROOT_AUTH);
+  if (rtc != 0)
+    return rtc;
 
-  return rtc;
+  nwl_security->key_counter = data[0];
+  nwl_security->frame_counter = read_frame_counter(data);
+  return 0;
 }
 
 int d7ap_fs_write_nwl_security(dae_nwl_security_t *nwl_security)
 {
+  uint8_t data[D7A_FILE_NWL_SECURITY_SIZE];
+
   if(!is_file_defined(D7A_FILE_NWL_SECURITY)) return -ENOENT;
 
-  dae_nwl_security_t sec;
-  memcpy(&sec, nwl_security, sizeof (sec));
-  sec.frame_counter = (uint32_t)__builtin_bswap32(nwl_security->frame_counter); // correct endianess
-  return (d7ap_fs_write_file(D7A_FILE_NWL_SECURITY, 0, (uint8_t*)&sec, D7A_FILE_NWL_SECURITY_SIZE, ROOT_AUTH));
+  write_counters(data, nwl_security->key_counter, nwl_security->frame_counter);
+  return d7ap_fs_write_file(D7A_FILE_NWL_SECURITY, 0, data, sizeof(data), ROOT_AUTH);
 }
+
+#define SSR_HEADER_SIZE 2 // filter mode and number of trusted nodes
+#define SSR_ENTRY_SIZE  (D7A_FILE_NWL_SECURITY_SIZE + D7A_FILE_UID_SIZE)
 
 int d7ap_fs_read_nwl_security_state_register(dae_nwl_ssr_t *node_security_state)
 {
-  int rtc;
-  uint32_t length = sizeof(dae_nwl_ssr_t);
+  uint8_t header[SSR_HEADER_SIZE] = { 0 };
+  uint32_t length = sizeof(header);
 
   if(!is_file_defined(D7A_FILE_NWL_SECURITY_STATE_REG)) return -ENOENT;
 
-  rtc = (d7ap_fs_read_file(D7A_FILE_NWL_SECURITY_STATE_REG, 0,
-                           (uint8_t*)node_security_state, &length, ROOT_AUTH));
+  int rtc = d7ap_fs_read_file(D7A_FILE_NWL_SECURITY_STATE_REG, 0, header, &length, ROOT_AUTH);
   if (rtc != 0)
     return rtc;
 
-   // correct endiannes
-  for(uint8_t i = 0; i < node_security_state->trusted_node_nb; i++)
+  node_security_state->filter_mode = header[0];
+  node_security_state->trusted_node_nb = 0;
+
+  // stop at the entries the table or the file has no room for
+  for(uint8_t i = 0; (i < header[1]) && (i < FRAMEWORK_FS_TRUSTED_NODE_TABLE_SIZE); i++)
   {
-    node_security_state->trusted_node_table[i].frame_counter = (uint32_t)__builtin_bswap32(node_security_state->trusted_node_table[i].frame_counter);
+    dae_nwl_trusted_node_t *node = &node_security_state->trusted_node_table[i];
+    uint8_t entry[SSR_ENTRY_SIZE];
+
+    length = sizeof(entry);
+    rtc = d7ap_fs_read_file(D7A_FILE_NWL_SECURITY_STATE_REG, SSR_HEADER_SIZE + (i * SSR_ENTRY_SIZE), entry, &length, ROOT_AUTH);
+    if (rtc != 0 || length != sizeof(entry))
+      break;
+
+    node->key_counter = entry[0];
+    node->frame_counter = read_frame_counter(entry);
+    memcpy(node->addr, &entry[D7A_FILE_NWL_SECURITY_SIZE], sizeof(node->addr));
+    node_security_state->trusted_node_nb++;
   }
 
-  return rtc;
+  return 0;
 }
 
 static int write_security_state_register_entry(dae_nwl_trusted_node_t *trusted_node, uint8_t trusted_node_nb)
 {
-  assert(trusted_node_nb <= FRAMEWORK_FS_TRUSTED_NODE_TABLE_SIZE);
+  uint8_t entry[SSR_ENTRY_SIZE];
 
-  uint16_t entry_offset = (D7A_FILE_NWL_SECURITY_SIZE + D7A_FILE_UID_SIZE)*(trusted_node_nb - 1) + 2;
-  // correct endiannes before writing
-  dae_nwl_trusted_node_t node;
-  memcpy(&node, trusted_node, sizeof(dae_nwl_trusted_node_t));
-  node.frame_counter = __builtin_bswap32(node.frame_counter);
-  return (d7ap_fs_write_file(D7A_FILE_NWL_SECURITY, entry_offset, (uint8_t*)&node, sizeof(dae_nwl_trusted_node_t), ROOT_AUTH));
+  if (trusted_node_nb == 0 || trusted_node_nb > FRAMEWORK_FS_TRUSTED_NODE_TABLE_SIZE)
+    return -EINVAL;
+
+  write_counters(entry, trusted_node->key_counter, trusted_node->frame_counter);
+  memcpy(&entry[D7A_FILE_NWL_SECURITY_SIZE], trusted_node->addr, sizeof(trusted_node->addr));
+  return d7ap_fs_write_file(D7A_FILE_NWL_SECURITY_STATE_REG, SSR_HEADER_SIZE + ((trusted_node_nb - 1) * SSR_ENTRY_SIZE), entry, sizeof(entry), ROOT_AUTH);
 }
 
 int d7ap_fs_add_nwl_security_state_register_entry(dae_nwl_trusted_node_t *trusted_node,
                                                   uint8_t trusted_node_nb)
 {
-  // TODO test
-  assert(trusted_node_nb <= FRAMEWORK_FS_TRUSTED_NODE_TABLE_SIZE);
   if(!is_file_defined(D7A_FILE_NWL_SECURITY_STATE_REG)) return -ENOENT;
 
   // first add the new entry ...
-  write_security_state_register_entry(trusted_node, trusted_node_nb);
+  int rtc = write_security_state_register_entry(trusted_node, trusted_node_nb);
+  if (rtc != 0)
+    return rtc;
+
   // ... and finally update the node count
-  return (d7ap_fs_write_file(D7A_FILE_NWL_SECURITY, 1, &trusted_node_nb, 1, ROOT_AUTH));
+  return (d7ap_fs_write_file(D7A_FILE_NWL_SECURITY_STATE_REG, 1, &trusted_node_nb, 1, ROOT_AUTH));
 }
 
 int d7ap_fs_update_nwl_security_state_register(dae_nwl_trusted_node_t *trusted_node,

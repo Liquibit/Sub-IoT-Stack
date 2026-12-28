@@ -65,6 +65,14 @@ static timer_tick_t NGDEF(_fg_scan_timeout_ticks);
 
 #if defined(MODULE_D7AP_NLS_ENABLED)
 static dae_nwl_security_t NGDEF(_security_state);
+
+/*
+ * A frame counter may never be used twice, also not after a reset. Writing the file for each frame
+ * would wear out the storage and take time in the middle of a dialog, so the file is this many
+ * frames ahead: it holds the first counter which may not be used before it is written again.
+ */
+#define FRAME_COUNTER_RESERVED 256
+static uint32_t frame_counter_stored;
 #define security_state NG(_security_state)
 
 static dae_nwl_ssr_t NGDEF(_node_security_state);
@@ -273,6 +281,7 @@ void d7anp_init()
 
     /* Read the NWL security parameters */
     d7ap_fs_read_nwl_security(&security_state);
+    frame_counter_stored = security_state.frame_counter;
     DPRINT("Initial Key counter %d", security_state.key_counter);
     DPRINT("Initial Frame counter %ld", security_state.frame_counter);
     /* Read the NWL security state of the successfully decrypted and authenticated devices */
@@ -331,8 +340,17 @@ security:
         packet->d7anp_security.key_counter = security_state.key_counter;
         DPRINT("Frame counter %ld", packet->d7anp_security.frame_counter);
 
-        // Update the frame counter in the D7A file
-        d7ap_fs_write_nwl_security(&security_state);
+        if (packet->d7anp_security.frame_counter >= frame_counter_stored)
+        {
+            dae_nwl_security_t stored = security_state;
+
+            stored.frame_counter = packet->d7anp_security.frame_counter < (uint32_t)~0 - FRAME_COUNTER_RESERVED ?
+                packet->d7anp_security.frame_counter + FRAME_COUNTER_RESERVED : (uint32_t)~0;
+            if (d7ap_fs_write_nwl_security(&stored) == 0)
+                frame_counter_stored = stored.frame_counter;
+            else
+                log_print_error_string("Frame counter not stored");
+        }
     }
 #else
     assert(packet->d7anp_ctrl.nls_method == AES_NONE); // when encryption is requested the MODULE_D7AP_NLS_ENABLED cmake option should be set
@@ -698,7 +716,7 @@ bool d7anp_disassemble_packet_header(packet_t* packet, uint8_t *data_idx)
 
     if (packet->d7anp_ctrl.nls_method)
     {
-        dae_nwl_trusted_node_t *node;
+        dae_nwl_trusted_node_t *node = NULL;
         uint8_t nls_method = packet->d7anp_ctrl.nls_method;
         bool create_node = false;
         bool prevent_replay_attack = false;
@@ -740,10 +758,7 @@ bool d7anp_disassemble_packet_header(packet_t* packet, uint8_t *data_idx)
                 return false;
             }
 
-            // update the node
-            if (node)
-                node->frame_counter = packet->d7anp_security.frame_counter;
-            else
+            if (!node)
             {
                 if (ID_TYPE_IS_BROADCAST(packet->dll_header.control_target_id_type) &&
                      !(node_security_state.filter_mode & ALLOW_NEW_SSR_ENTRY_IN_BCAST))
@@ -759,9 +774,18 @@ bool d7anp_disassemble_packet_header(packet_t* packet, uint8_t *data_idx)
         if (!d7anp_unsecure_payload(packet, *data_idx))
             return false;
 
-        if (create_node)
-             add_trusted_node(packet->origin_access_id, packet->d7anp_security.frame_counter,
-                              packet->d7anp_security.key_counter);
+        if (prevent_replay_attack)
+        {
+            // only now the frame is known to come from this node
+            if (create_node)
+                 node = add_trusted_node(packet->origin_access_id, packet->d7anp_security.frame_counter,
+                                         packet->d7anp_security.key_counter);
+            else
+                 node->frame_counter = packet->d7anp_security.frame_counter;
+
+            if (node)
+                latest_node = node;
+        }
     }
 #endif
 
