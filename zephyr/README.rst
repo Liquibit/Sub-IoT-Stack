@@ -96,6 +96,17 @@ Frames are coded while they are sent and decoded while they come in, with the FE
 Sub-IoT, so a FEC coded frame can be longer than the LoRa drivers hold: up to 255 bytes before
 coding, as without FEC. An advertising flood is one transmission without gaps, its background
 frames each carrying their own preamble and sync word, as with the Sub-IoT SX127x driver.
+
+Sub-IoT also has a LoRa channel class, which is not in the DASH7 specification. It sends the
+same coded frames as the payload of LoRa packets, with coding rate 4/5, a preamble of 8 symbols,
+the sync word of private networks and without the CRC of the radio. The bandwidth and spreading
+factor come from the factory settings file, 125 kHz and 9 by default. All devices of a network
+need the same ones. The class has these limits:
+
+* A frame holds at most 255 bytes after coding, so FEC halves the longest frame.
+* Devices cannot be woken up: they must scan continuously, with a scan automation period of 0.
+  A device with another period does not scan, and a frame for such a device is not sent.
+
 The channel frequencies follow from the channel ID, and the sync words from the channel coding,
 as in the Sub-IoT SX127x driver. The bit rates, frequency deviations, preamble lengths, preamble
 detectors, receiver bandwidths and transmit gain offset come from the factory settings file
@@ -104,10 +115,14 @@ detectors, receiver bandwidths and transmit gain offset come from the factory se
 * The receiver bandwidth is the narrowest filter of the radio at least as wide as the factory
   settings ask for, less a tolerance of 1/32. With the default factory settings, this selects the
   same SX127x filters as the Sub-IoT driver.
-* The RSSI smoothing factory setting and the LoRa channel class are not supported. Radios other than
-  the SX127x take the preamble detector length, if their driver supports it, but not its tolerance.
-  A tolerance above the 31 the SX127x holds is taken as 31. The RSSI offset is added to the RSSI by
-  the physical layer rather than by the radio.
+* The RSSI smoothing factory setting is not supported. Radios other than the SX127x take the
+  preamble detector length, if their driver supports it, but not its tolerance. A tolerance above
+  the 31 the SX127x holds is taken as 31. The RSSI offset is added to the RSSI by the physical layer
+  rather than by the radio, and not in the LoRa class, as with Sub-IoT.
+* LoRa packets with a spreading factor of 11 or 12 at 125 kHz, and others with symbols longer than
+  16 ms, use the low data rate optimization, which the Sub-IoT driver never does: they are not
+  compatible with its devices.
+* A LoRa packet whose size does not match the length of the frame in it is dropped.
 * The transmit power goes up to ``CONFIG_SUB_IOT_D7AP_TX_POWER_MAX``, 20 dBm by default as on the
   Sub-IoT platforms that use the PA_BOOST output of the SX127x. The samples set 15 dBm on the
   B-L072Z-LRWAN1, as its Sub-IoT platform. The SX127x driver selects the output from the devicetree:
@@ -117,14 +132,20 @@ detectors, receiver bandwidths and transmit gain offset come from the factory se
   it.
 * The LoRa drivers round an RSSI that falls on a half dB towards the stronger level, the Sub-IoT
   SX127x driver towards the weaker one: the same signal can read 1 dB stronger.
-* A transmission the stack stops goes on with the bytes the radio driver holds already, up to 256.
+* A transmission the stack stops goes on with the bytes the radio driver holds already, up to 256. A
+  LoRa packet goes on to its end, and the stack waits for it: 1.25 s for the longest one with the
+  default factory settings.
 * The LoRa drivers send a continuous wave for a set time and block the caller meanwhile. The
   physical layer sends it in chunks of one second from the work queue, so the stack stops it within
   a second and the watchdog is fed in between. The carrier drops for the time the driver takes to
   restart it between two chunks.
-* The SX127x driver waits for the start-up time of the receiver filter and 8 RSSI samples before it
-  reads the RSSI, as the Sub-IoT driver does, see ``lora_rssi()``. The SX126x driver waits until the
-  radio reports a level, 0.7 ms at low rate with the default factory settings.
+* Except in the LoRa class, the SX127x driver waits for the start-up time of the receiver filter and
+  8 RSSI samples before it reads the RSSI, as the Sub-IoT driver does, see ``lora_rssi()``. The
+  SX126x driver waits until the radio reports a level, 0.7 ms at low rate with the default factory
+  settings. In the LoRa class, the wait depends on the bandwidth: 60 us and 25 of its periods with
+  the SX127x driver, 0.26 ms at 125 kHz, and 150 us and 128 periods with the SX126x driver, 1.2 ms
+  at 125 kHz. With both modems, an SX127x without TCXO that just left its sleep mode first takes up
+  to 0.25 ms to start its crystal.
 * The LoRa drivers wait for the TCXO start-up time of the devicetree each time the radio wakes,
   where the Sub-IoT driver switches the TCXO off when the radio sleeps and on again when it wakes,
   but never waits for it. The physical layer keeps the radio in standby, its TCXO running, with
@@ -321,9 +342,9 @@ driven by the native SX127x driver. It models the registers, the FIFO, the DIO l
 of the packets. An emulator of the SX1262 (``CONFIG_LORA_SX126X_EMUL``) takes its place when the
 ``lora0`` alias is a ``semtech,sx1262`` node.
 
-Several native_sim processes, with either radio, communicate over a simulated radio channel
-(``CONFIG_LORA_SX127X_EMUL_AIR_NATIVE`` and ``CONFIG_LORA_SX126X_EMUL_AIR_NATIVE``), configured with
-the following command line options:
+Several native_sim processes, with either radio, exchange GFSK and LoRa packets over a simulated
+radio channel (``CONFIG_LORA_SX127X_EMUL_AIR_NATIVE`` and ``CONFIG_LORA_SX126X_EMUL_AIR_NATIVE``),
+configured with the following command line options:
 
 ``--sx127x-air-nodes=<count>``
    Number of processes sharing the channel.
