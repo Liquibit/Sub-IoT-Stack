@@ -10,6 +10,10 @@ For more information visit the [Sub-IoT site](https://sub-iot.github.io/Sub-IoT-
 
 Please refer to the [documentation section on our site](https://sub-iot.github.io/Sub-IoT-Stack/docs/home/).
 
+# Zephyr
+
+This branch is also a [Zephyr](https://www.zephyrproject.org) module: Zephyr replaces the platforms, chip drivers and scheduler of Sub-IoT. See [zephyr/README.rst](zephyr/README.rst) for the integration, its samples and how to add it to a workspace.
+
 # Related repositories
 
 [pyd7a](https://github.com/Sub-IoT/pyd7a) provides a collection of python modules, supporting the DASH7 Alliance Protocol in general, and Sub-IoT in particular.
