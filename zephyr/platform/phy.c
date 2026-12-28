@@ -29,6 +29,11 @@
  * announces the time left until the end of Tsched, see bg_adv_eta(); the
  * foreground frame follows a few ticks later, with its preamble stretched to
  * its start time.
+ *
+ * The LoRa channel class of Sub-IoT, which is not in the DASH7 specification,
+ * sends the same coded frames as the payload of LoRa packets, without the CRC
+ * of the radio. A frame of more than 255 coded bytes does not fit in one. Its
+ * devices cannot be woken up: Sub-IoT has no working background frames for it.
  */
 
 #include <string.h>
@@ -45,6 +50,7 @@
 #include "d7ap_fs.h"
 #include "errors.h"
 #include "fec.h"
+#include "hwwatchdog.h"
 #include "packet_queue.h"
 #include "phy.h"
 #include "pn9.h"
@@ -68,6 +74,8 @@ LOG_MODULE_DECLARE(sub_iot, CONFIG_SUB_IOT_LOG_LEVEL);
 #define SYNC_WORD_LEN  2U
 #define PREAMBLE_BYTE  0xaaU
 #define FEC_HEADER_LEN 4U
+/* Coded bytes of a frame with an odd length which fec_calculated_decoded_length() leaves out */
+#define FEC_ODD_EXTRA_LEN 4
 
 /* Preamble of the frames that follow the first one in a transmission, in bytes */
 #define BG_PREAMBLE_LEN(ch_class)                                                                  \
@@ -93,7 +101,11 @@ static const uint8_t bg_scan_timeout[] = {
 	[PHY_CLASS_HI_RATE] = 2,
 };
 
-/* Sync words per syncword class and coding scheme */
+/* LoRa packets: their preamble in symbols, and the most bytes they hold */
+#define LORA_PREAMBLE_LEN 8U
+#define LORA_FRAME_MAX    255U
+
+/* Sync words per syncword class and coding scheme, except with LoRa */
 static const uint16_t sync_words[2][4] = {
 	{0xe6d0, 0x0000, 0xf498, 0xe6d0},
 	{0x0b67, 0x0000, 0x192f, 0x0b67},
@@ -116,8 +128,13 @@ static const uint16_t sync_words[2][4] = {
  */
 #define CW_CHUNK_S 1U
 
-/* Longest wait for a transmission the stack gave up on */
-#define TX_WAIT_TIMEOUT K_SECONDS(1)
+/*
+ * Longest wait for a transmission the stack gave up on: a GFSK one ends with the bytes the driver
+ * has, a LoRa packet goes on until its end
+ */
+#define TX_WAIT_MS 1000U
+/* That can be longer than the watchdog allows, which is fed at least this often meanwhile */
+#define TX_WAIT_SLICE_MS 500U
 
 enum phy_state {
 	STATE_IDLE,
@@ -134,6 +151,7 @@ struct class_settings {
 	uint32_t fdev;
 	/* Receiver bandwidth on one sideband */
 	uint32_t rx_bw;
+	/* In bytes, in symbols for the LoRa class */
 	uint8_t preamble_len;
 	/* Preamble bytes the receiver detects, and the chip errors it tolerates in them */
 	uint8_t preamble_detect_len;
@@ -165,11 +183,23 @@ static phy_tx_packet_callback_t transmitted_callback;
 static channel_id_t current_channel;
 static syncword_class_t current_syncword_class;
 static struct lora_modem_config_gfsk radio_config;
+static struct lora_modem_config radio_lora_config;
+/* Which of both the radio is set up with, when it is */
+static bool radio_is_lora;
 static bool radio_configured;
 
 static struct class_settings settings[4];
+/* Modulation of the LoRa class, from the factory settings file as well */
+static struct {
+	/* Not set if the factory settings are not valid */
+	bool valid;
+	enum lora_signal_bandwidth bandwidth;
+	enum lora_datarate datarate;
+	/* Duration of a symbol, as Sub-IoT computes it: see phy_calculate_tx_duration() */
+	uint16_t symbol_ms;
+} lora_settings;
 static int8_t gain_offset;
-/* RSSI offset of the factory settings, in dB, which Sub-IoT has the radio add */
+/* RSSI offset of the factory settings, in dB, which Sub-IoT has the FSK modem of the radio add */
 static int8_t rssi_offset;
 
 /* Reception statistics written to the DLL status file */
@@ -233,6 +263,7 @@ static struct k_poll_signal tx_signal;
 static struct k_poll_event tx_event;
 static struct k_work_poll tx_done_work;
 static bool tx_in_flight;
+static uint32_t tx_wait_ms = TX_WAIT_MS;
 static hw_radio_packet_t *tx_packet;
 static bool cont_tx_stopping;
 
@@ -302,6 +333,11 @@ static bool is_fec(const channel_id_t *channel)
 	return channel->channel_header.ch_coding == PHY_CODING_FEC_PN9;
 }
 
+static bool is_lora(const channel_id_t *channel)
+{
+	return channel->channel_header.ch_class == PHY_CLASS_LORA;
+}
+
 /* Time on air of a number of bytes, in timer ticks, rounded up */
 static timer_tick_t bytes_to_ticks(uint32_t bytes, uint32_t bitrate)
 {
@@ -341,11 +377,8 @@ static uint32_t channel_frequency(const channel_id_t *channel)
 
 static bool channel_valid(const channel_id_t *channel)
 {
-	uint8_t ch_class = channel->channel_header.ch_class;
-
-	if ((ch_class != PHY_CLASS_LO_RATE) && (ch_class != PHY_CLASS_NORMAL_RATE) &&
-	    (ch_class != PHY_CLASS_HI_RATE)) {
-		LOG_ERR("Channel class %u not supported", ch_class);
+	if (is_lora(channel) && !lora_settings.valid) {
+		LOG_ERR("No valid LoRa settings");
 		return false;
 	}
 
@@ -757,6 +790,52 @@ static int tx_fill_cb(const struct device *dev, uint8_t *buf, size_t size, void 
 	return (int)tx_stream_read(buf, size);
 }
 
+/* Transmit power for an EIRP, or the last one for a reception, see radio_configure() */
+static int8_t radio_tx_power(bool tx, eirp_t eirp)
+{
+	if (!tx) {
+		return radio_is_lora ? radio_lora_config.tx_power : radio_config.tx_power;
+	}
+
+	return CLAMP(eirp - gain_offset, EIRP_MIN, EIRP_MAX);
+}
+
+/* Set the radio up for the LoRa channel class, as Sub-IoT does */
+static int radio_configure_lora(const channel_id_t *channel, bool tx, eirp_t eirp,
+				uint16_t preamble_len)
+{
+	struct lora_modem_config config;
+	int err;
+
+	(void)memset(&config, 0, sizeof(config));
+	config.frequency = channel_frequency(channel);
+	config.bandwidth = lora_settings.bandwidth;
+	config.datarate = lora_settings.datarate;
+	config.coding_rate = CR_4_5;
+	config.preamble_len = preamble_len;
+	config.tx_power = radio_tx_power(tx, eirp);
+	config.tx = tx;
+	config.packet_crc_disable = true;
+
+	if (radio_configured && radio_is_lora &&
+	    (memcmp(&config, &radio_lora_config, sizeof(config)) == 0)) {
+		return 0;
+	}
+
+	err = lora_config(radio, &config);
+	if (err < 0) {
+		LOG_ERR("Radio configuration failed (%d)", err);
+		radio_configured = false;
+		return err;
+	}
+
+	(void)memcpy(&radio_lora_config, &config, sizeof(config));
+	radio_is_lora = true;
+	radio_configured = true;
+
+	return 0;
+}
+
 /*
  * Set the radio up. A configuration identical to the current one is not
  * applied again. Must be called with the radio stopped.
@@ -768,6 +847,13 @@ static int radio_configure(const channel_id_t *channel, syncword_class_t syncwor
 	uint16_t sync_word = sync_words[syncword_class][channel->channel_header.ch_coding];
 	struct lora_modem_config_gfsk config;
 	int err;
+
+	current_channel = *channel;
+	current_syncword_class = syncword_class;
+
+	if (is_lora(channel)) {
+		return radio_configure_lora(channel, tx, eirp, preamble_len);
+	}
 
 	/* Padding included, for the comparison with the configuration applied */
 	(void)memset(&config, 0, sizeof(config));
@@ -786,8 +872,7 @@ static int radio_configure(const channel_id_t *channel, syncword_class_t syncwor
 	 * A reception does not use it. It keeps the last one, so that the driver does not write
 	 * the power settings again between each reception and transmission.
 	 */
-	config.tx_power = tx ? CLAMP(eirp - gain_offset, EIRP_MIN, EIRP_MAX)
-			     : radio_config.tx_power;
+	config.tx_power = radio_tx_power(tx, eirp);
 	config.tx = tx;
 	config.whitening = false;
 	config.packet_crc_disable = true;
@@ -802,10 +887,8 @@ static int radio_configure(const channel_id_t *channel, syncword_class_t syncwor
 		config.rx_drain_cb = tx ? NULL : rx_drain_cb;
 	}
 
-	current_channel = *channel;
-	current_syncword_class = syncword_class;
-
-	if (radio_configured && (memcmp(&config, &radio_config, sizeof(config)) == 0)) {
+	if (radio_configured && !radio_is_lora &&
+	    (memcmp(&config, &radio_config, sizeof(config)) == 0)) {
 		return 0;
 	}
 
@@ -817,6 +900,7 @@ static int radio_configure(const channel_id_t *channel, syncword_class_t syncwor
 	}
 
 	(void)memcpy(&radio_config, &config, sizeof(config));
+	radio_is_lora = false;
 	radio_configured = true;
 
 	return 0;
@@ -836,6 +920,7 @@ static void radio_wait_tx(void)
 {
 	struct k_poll_event event =
 		K_POLL_EVENT_INITIALIZER(K_POLL_TYPE_SIGNAL, K_POLL_MODE_NOTIFY_ONLY, &tx_signal);
+	k_timepoint_t end = sys_timepoint_calc(K_MSEC(tx_wait_ms));
 
 	if (!tx_in_flight) {
 		return;
@@ -849,8 +934,13 @@ static void radio_wait_tx(void)
 	 */
 	(void)k_work_poll_cancel(&tx_done_work);
 
-	if (k_poll(&event, 1, TX_WAIT_TIMEOUT) != 0) {
-		LOG_ERR("Transmission does not end");
+	while (k_poll(&event, 1, K_MSEC(TX_WAIT_SLICE_MS)) != 0) {
+		if (sys_timepoint_expired(end)) {
+			LOG_ERR("Transmission does not end");
+			break;
+		}
+
+		hw_watchdog_feed();
 	}
 
 	tx_in_flight = false;
@@ -883,7 +973,46 @@ static void radio_keep_awake(bool enable)
 	if (radio_awake != enable) {
 		radio_awake = enable;
 		(void)lora_keep_awake(radio, enable);
+
+		/* Configured again after it slept: the driver calibrates a LoRa receiver then */
+		if (!enable && radio_is_lora) {
+			radio_configured = false;
+		}
 	}
+}
+
+/*
+ * Decode a LoRa packet into frame_buf. Nothing but its length tells the frames on a channel
+ * apart: LoRa packets carry no DASH7 sync word. Returns false for a packet that is no frame of
+ * the kind the stack waits for.
+ */
+static bool rx_lora_packet(const struct device *dev, uint8_t *data, uint16_t size)
+{
+	bool fec = is_fec(&current_channel);
+	size_t hdr_len = fec ? FEC_HEADER_LEN : 1U;
+	int len;
+
+	if (size < hdr_len) {
+		return false;
+	}
+
+	/*
+	 * The length Sub-IoT computes for a frame with FEC leaves out the last coded bytes of one
+	 * with an odd number of bytes. They hold nothing but the trellis terminator.
+	 */
+	len = frame_len_cb(dev, data, hdr_len, NULL);
+	if ((len < 0) || ((size != len) && (!fec || (size != (len + FEC_ODD_EXTRA_LEN))))) {
+		return false;
+	}
+
+	rx_drain_cb(dev, data, size, NULL);
+
+	return true;
+}
+
+static int16_t rssi_correct(int16_t rssi)
+{
+	return radio_is_lora ? rssi : (rssi + rssi_offset);
 }
 
 static void radio_rx_cb(const struct device *dev, uint8_t *data, uint16_t size, int16_t rssi,
@@ -901,8 +1030,12 @@ static void radio_rx_cb(const struct device *dev, uint8_t *data, uint16_t size, 
 	/* Before decoding, as the Sub-IoT driver takes it on reception */
 	timestamp = timer_get_counter_value();
 
-	/* A background frame has a fixed length, the radio has all of it */
-	if (radio_config.fixed_len) {
+	if (radio_is_lora) {
+		if (!rx_lora_packet(dev, data, size)) {
+			return;
+		}
+	} else if (radio_config.fixed_len) {
+		/* A background frame has a fixed length, the radio has all of it */
 		rx_stream_start(is_fec(&current_channel), size);
 		rx_drain_cb(dev, data, size, NULL);
 	}
@@ -919,9 +1052,8 @@ static void radio_rx_cb(const struct device *dev, uint8_t *data, uint16_t size, 
 		return;
 	}
 
-	/* rx_drain_cb() decoded it into frame_buf, except a frame of a fixed length */
 	rx_last.len = MIN(rx_stream.fec ? (rx_stream.len / 2U) : rx_stream.len, PHY_FRAME_MAX);
-	rx_last.rssi = rssi + rssi_offset;
+	rx_last.rssi = rssi_correct(rssi);
 	rx_last.timestamp = timestamp;
 	rx_last.session = session >> 1;
 
@@ -959,7 +1091,7 @@ static int16_t radio_read_rssi(void)
 		return HW_RSSI_INVALID;
 	}
 
-	return rssi + rssi_offset;
+	return rssi_correct(rssi);
 }
 
 /* Have tx_done_handler() run once tx_signal is raised */
@@ -979,8 +1111,15 @@ static void radio_watch_tx(void)
 /* Send the bytes of tx_stream, after tx_stream_start() */
 static int radio_send(void)
 {
+	const struct sub_iot_phy_coder *coder = &tx_stream.coder;
 	size_t len;
 	int err;
+
+	/* The driver sends a LoRa packet as it gets it, without asking for more bytes */
+	if (radio_is_lora && ((coder->total * (coder->fec ? 2U : 1U)) > LORA_FRAME_MAX)) {
+		LOG_WRN("Frame of %u bytes too long for a LoRa packet", coder->len);
+		return -ENOTSUP;
+	}
 
 	/* The driver copies them, and asks for the next ones from tx_fill_cb() */
 	len = tx_stream_read(frame_buf, TX_START_MAX);
@@ -993,32 +1132,40 @@ static int radio_send(void)
 		return err;
 	}
 
+	tx_wait_ms = TX_WAIT_MS + (radio_is_lora ? lora_airtime(radio, len) : 0U);
 	radio_watch_tx();
 
 	return 0;
 }
 
 /*
- * Send a frame of the data link layer, with the flood before it if any. Some
- * radios cannot send more than 255 bytes in one packet: their driver refuses a
- * longer transmission with -ENOTSUP, before anything is on air. The data link
- * layer asserts that a transmission starts, and only expects its end. So a
- * refused one ends as one that fails later does, from the work queue: see
+ * End a transmission that is not possible, before anything is on air. The data
+ * link layer asserts that a transmission starts, and only expects its end. So
+ * it ends as one that fails later does, from the work queue: see
  * tx_done_handler().
+ */
+static void radio_refuse_tx(void)
+{
+	(void)k_poll_signal_raise(&tx_signal, -ENOTSUP);
+	radio_watch_tx();
+}
+
+/*
+ * Send a frame of the data link layer, with the flood before it if any. Some
+ * radios, and LoRa on all of them, cannot send more than 255 bytes in one
+ * packet: a longer transmission is refused with -ENOTSUP.
  */
 static int radio_send_frame(void)
 {
 	int err;
 
 	err = radio_send();
-	if (err != -ENOTSUP) {
-		return err;
+	if (err == -ENOTSUP) {
+		radio_refuse_tx();
+		return 0;
 	}
 
-	(void)k_poll_signal_raise(&tx_signal, err);
-	radio_watch_tx();
-
-	return 0;
+	return err;
 }
 
 static void status_write(void)
@@ -1040,6 +1187,42 @@ static void status_write(void)
 	sys_put_be16(bg_trigger_ratio, &buffer[0]);
 	sys_put_be16(scan_timeout_ratio, &buffer[2]);
 	(void)d7ap_fs_write_file(D7A_FILE_DLL_STATUS_FILE_ID, 8, buffer, sizeof(buffer), ROOT_AUTH);
+}
+
+/* LoRa modulation of the factory settings, the bandwidth in Hz */
+static void lora_settings_set(uint32_t bandwidth, uint8_t datarate)
+{
+	/* Bandwidths of an SX127x, of which Sub-IoT takes the closest */
+	static const struct {
+		uint32_t hz;
+		enum lora_signal_bandwidth bandwidth;
+	} bandwidths[] = {
+		{7800U, BW_7_KHZ},     {10400U, BW_10_KHZ},   {15600U, BW_15_KHZ},
+		{20800U, BW_20_KHZ},   {31250U, BW_31_KHZ},   {41700U, BW_41_KHZ},
+		{62500U, BW_62_KHZ},   {125000U, BW_125_KHZ}, {250000U, BW_250_KHZ},
+		{500000U, BW_500_KHZ},
+	};
+	uint32_t closest = UINT32_MAX;
+
+	lora_settings.valid = (bandwidth != 0U) && IN_RANGE(datarate, SF_7, SF_12);
+	lora_settings.symbol_ms = 1U;
+	if (!lora_settings.valid) {
+		LOG_WRN("LoRa settings %u Hz, SF%u not supported", bandwidth, datarate);
+		return;
+	}
+
+	ARRAY_FOR_EACH_PTR(bandwidths, bw) {
+		uint32_t diff = (bandwidth > bw->hz) ? (bandwidth - bw->hz) : (bw->hz - bandwidth);
+
+		if (diff < closest) {
+			closest = diff;
+			lora_settings.bandwidth = bw->bandwidth;
+		}
+	}
+
+	lora_settings.datarate = (enum lora_datarate)datarate;
+	/* A shorter one would give frames that take no time */
+	lora_settings.symbol_ms = MAX((BIT(datarate) * MSEC_PER_SEC) / bandwidth, 1U);
 }
 
 static void fact_settings_file_change_callback(uint8_t file_id)
@@ -1074,11 +1257,12 @@ static void fact_settings_file_change_callback(uint8_t file_id)
 	settings[PHY_CLASS_LO_RATE].preamble_detect_tol = data[43];
 	settings[PHY_CLASS_NORMAL_RATE].preamble_detect_tol = data[44];
 	settings[PHY_CLASS_HI_RATE].preamble_detect_tol = data[45];
+	settings[PHY_CLASS_LORA].preamble_len = LORA_PREAMBLE_LEN;
+	lora_settings_set(sys_get_be32(&data[48]), data[52]);
 	/*
-	 * RSSI smoothing (46) and the LoRa settings (48 to 52) have no
-	 * equivalent in the LoRa driver API. The preamble tolerance of the high
-	 * rate class is also used for the transmission duration, as Sub-IoT
-	 * does.
+	 * RSSI smoothing (46) has no equivalent in the LoRa driver API. The
+	 * preamble tolerance of the high rate class is also used for the
+	 * transmission duration, as Sub-IoT does.
 	 */
 	if (data[46] != RSSI_SMOOTHING_DEFAULT) {
 		LOG_WRN("RSSI smoothing %u not supported", data[46]);
@@ -1112,6 +1296,7 @@ uint16_t phy_calculate_tx_duration(phy_channel_class_t channel_class, phy_coding
 {
 	uint32_t len = packet_length;
 	uint32_t rate_x10 = 60U;
+	uint32_t symbols;
 
 	if (ch_coding == PHY_CODING_FEC_PN9) {
 		len = fec_calculated_decoded_length(len);
@@ -1122,6 +1307,10 @@ uint16_t phy_calculate_tx_duration(phy_channel_class_t channel_class, phy_coding
 	}
 
 	switch (channel_class) {
+	case PHY_CLASS_LORA:
+		/* An estimate for SF9, somewhat short of the time on air */
+		symbols = LORA_PREAMBLE_LEN + 8U + (((2U * (len + 1U)) / 9U) * 5U);
+		return (uint16_t)MIN(symbols * lora_settings.symbol_ms, UINT16_MAX);
 	case PHY_CLASS_LO_RATE:
 		if (!payload_only) {
 			len += settings[PHY_CLASS_LO_RATE].preamble_len;
@@ -1270,7 +1459,7 @@ error_t phy_start_rx(channel_id_t *channel, syncword_class_t syncword_class,
 	}
 
 	state = STATE_RX;
-	LOG_DBG("RX on %u Hz, sync word class %u", radio_config.frequency, syncword_class);
+	LOG_DBG("RX on %u Hz, sync word class %u", channel_frequency(channel), syncword_class);
 
 	/* While receiving: a response can come before the file is written */
 	status_write();
@@ -1328,6 +1517,11 @@ error_t phy_start_background_scan(phy_rx_config_t *config, phy_rx_packet_callbac
 	}
 
 	if (!channel_valid(channel)) {
+		return EINVAL;
+	}
+
+	if (is_lora(channel)) {
+		LOG_WRN_ONCE("No background scan with LoRa: scan continuously instead");
 		return EINVAL;
 	}
 
@@ -1456,13 +1650,17 @@ error_t phy_send_packet(hw_radio_packet_t *packet, phy_tx_config_t *config,
 		return ESIZE;
 	}
 
-	if (!channel_valid(&config->channel_id)) {
-		return EINVAL;
-	}
-
 	radio_keep_awake(true);
 	radio_stop();
 	state = STATE_IDLE;
+
+	/* The upper layer cannot handle that a frame is not accepted: it gets lost instead */
+	if (!channel_valid(&config->channel_id)) {
+		tx_packet = packet;
+		state = STATE_TX;
+		radio_refuse_tx();
+		return SUCCESS;
+	}
 
 	if (radio_configure(&config->channel_id, config->syncword_class, true, config->eirp,
 			    settings[config->channel_id.channel_header.ch_class].preamble_len,
@@ -1481,7 +1679,7 @@ error_t phy_send_packet(hw_radio_packet_t *packet, phy_tx_config_t *config,
 	}
 
 	state = STATE_TX;
-	LOG_DBG("TX %u bytes on %u Hz", packet->length, radio_config.frequency);
+	LOG_DBG("TX %u bytes on %u Hz", packet->length, channel_frequency(&config->channel_id));
 
 	return SUCCESS;
 }
@@ -1542,10 +1740,6 @@ error_t phy_send_packet_with_advertising(hw_radio_packet_t *packet, phy_tx_confi
 		return EOFF;
 	}
 
-	if (!channel_valid(channel)) {
-		return EINVAL;
-	}
-
 	radio_keep_awake(true);
 	radio_stop();
 
@@ -1553,6 +1747,13 @@ error_t phy_send_packet_with_advertising(hw_radio_packet_t *packet, phy_tx_confi
 	bg_adv.config = *config;
 	current_channel = *channel;
 	tx_packet = packet;
+
+	if (is_lora(channel)) {
+		LOG_WRN("Devices cannot be woken up with LoRa, frame not sent");
+		state = STATE_BG_ADV;
+		radio_refuse_tx();
+		return SUCCESS;
+	}
 
 	/* Tadv = Tsched + Ttx + Tfg_startup + Tcalc, as Sub-IoT */
 	bg_duration = phy_calculate_tx_duration(channel->channel_header.ch_class,
@@ -1632,6 +1833,20 @@ static void cw_handler(struct k_work *work)
 	(void)k_work_submit_to_queue(&sub_iot_work_q, work);
 }
 
+/* Send the test frame of a continuous transmission, back to back with GFSK, once with LoRa */
+static int cont_tx_send(void)
+{
+	if (is_fec(&current_channel)) {
+		sub_iot_phy_coder_init(&tx_stream.coder, cont_tx_fec_frame, CONT_TX_FEC_LEN, true);
+	} else {
+		sub_iot_phy_coder_init(&tx_stream.coder, cont_tx_pn9_frame, CONT_TX_PN9_LEN, false);
+	}
+
+	tx_stream_start(radio_is_lora ? TX_MODE_FRAME : TX_MODE_CONT);
+
+	return radio_send();
+}
+
 void phy_continuous_tx(phy_tx_config_t const *tx_cfg, uint8_t time_period,
 		       phy_tx_packet_callback_t tx_cb)
 {
@@ -1665,15 +1880,8 @@ void phy_continuous_tx(phy_tx_config_t const *tx_cfg, uint8_t time_period,
 		return;
 	}
 
-	if (is_fec(channel)) {
-		sub_iot_phy_coder_init(&tx_stream.coder, cont_tx_fec_frame, CONT_TX_FEC_LEN, true);
-	} else {
-		sub_iot_phy_coder_init(&tx_stream.coder, cont_tx_pn9_frame, CONT_TX_PN9_LEN, false);
-	}
-
 	cont_tx_stopping = false;
-	tx_stream_start(TX_MODE_CONT);
-	if (radio_send() < 0) {
+	if (cont_tx_send() < 0) {
 		cont_tx_fail();
 		return;
 	}
@@ -1720,7 +1928,11 @@ static void tx_done_handler(struct k_work *work)
 		tx_end();
 		break;
 	case STATE_CONT_TX:
-		cont_tx_end();
+		/* A LoRa packet holds one frame: the next packet follows it */
+		if (!radio_is_lora || cont_tx_stopping || (result < 0) || (cont_tx_send() < 0)) {
+			cont_tx_end();
+		}
+
 		break;
 	default:
 		/*

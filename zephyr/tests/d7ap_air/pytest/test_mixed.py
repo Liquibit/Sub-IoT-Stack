@@ -30,8 +30,16 @@ NODES = {
 # with a flood of background frames, which announces the request.
 ACCESS_CLASSES = {'foreground': 0x01, 'background': 0x11}
 
-# Low rate channels of the 868 MHz band
-CHANNEL_HEADERS = {'pn9': 0x30, 'fec': 0x32}
+# Channels of the 868 MHz band: low rate, and LoRa
+CHANNEL_HEADERS = {'pn9': 0x30, 'fec': 0x32, 'lora_pn9': 0x34, 'lora_fec': 0x36}
+
+# How the devices scan, and the coding. No device can be woken up with LoRa.
+CASES = [
+    (scan, coding)
+    for scan in ACCESS_CLASSES
+    for coding in CHANNEL_HEADERS
+    if scan == 'foreground' or not coding.startswith('lora')
+]
 
 UID_FILE_ID = 0x00
 UID_SIZE = 8
@@ -41,6 +49,7 @@ ACCESS_PROFILE_FILE_ID = 0x20
 DATA_FILE_ID = 0x50
 
 RESP_MODE_PREFERRED = 6
+ID_TYPE_NBID = 0
 ID_TYPE_NOID = 1
 
 ALP_CTRL_EOP = 0x80
@@ -49,6 +58,13 @@ ALP_CTRL_ERR = 0x40
 # Data of a long request. After a background frame, the stack waits 200 ticks (195 ms) for the end
 # of the foreground frame. At the low rate, a FEC coded request with more data does not fit.
 DATA_SIZES = {'foreground': 180, 'background': 60}
+
+# A LoRa packet holds a FEC coded frame of at most 124 bytes, headers included
+LORA_FEC_DATA_SIZE = 80
+
+# Bytes read from each of the 3 access profiles
+PROFILE_SIZE = 58
+LORA_FEC_PROFILE_SIZE = 25
 
 # The stack answers at a random time in the response period, about 10 s for the first request of
 # a dialog
@@ -63,18 +79,20 @@ def alp_commands(node: Node) -> list[list[AlpAction]]:
     return [parse_alp(f.payload) for f in list(node.frames) if f.type == FRAME_TYPE_ALP_DATA]
 
 
-def send_request(node: Node, tag: int, access_class: int, actions: bytes) -> None:
+def broadcast_addressee(access_class: int, coding: str) -> bytes:
+    """Return the addressee of a request to any device.
+
+    The response period without a number of devices is for 32 of them: about 30 s with LoRa, and
+    twice that with FEC.
+    """
+    if coding.startswith('lora'):
+        return bytes([ID_TYPE_NBID << 4, access_class, 1])
+    return bytes([ID_TYPE_NOID << 4, access_class])
+
+
+def send_request(node: Node, tag: int, addressee: bytes, actions: bytes) -> None:
     """Have a device send ALP actions to the other one, and ask for an answer."""
-    forward = bytes(
-        [
-            ALP_OP_FORWARD,
-            ALP_ITF_ID_D7ASP,
-            RESP_MODE_PREFERRED,
-            0,
-            ID_TYPE_NOID << 4,
-            access_class,
-        ]
-    )
+    forward = bytes([ALP_OP_FORWARD, ALP_ITF_ID_D7ASP, RESP_MODE_PREFERRED, 0]) + addressee
     command = bytes([ALP_OP_REQUEST_TAG | ALP_CTRL_EOP, tag]) + forward + actions
     node.send(encode_frame(tag, FRAME_TYPE_ALP_DATA, command))
 
@@ -111,11 +129,16 @@ def file_data(actions: list[AlpAction]) -> list[tuple[int, bytes]]:
     return [(a.file_id, a.data) for a in actions if a.op == ALP_OP_RETURN_FILE_DATA]
 
 
-@pytest.mark.parametrize('coding', CHANNEL_HEADERS)
-@pytest.mark.parametrize('scan', ACCESS_CLASSES)
+@pytest.mark.parametrize('scan, coding', CASES)
 def test_requests(build_dirs, start_node, scan: str, coding: str):
     port = find_free_udp_ports(len(NODES))
     access_class = ACCESS_CLASSES[scan]
+    addressee = broadcast_addressee(access_class, coding)
+    data_size = DATA_SIZES[scan]
+    profile_size = PROFILE_SIZE
+    if coding == 'lora_fec':
+        data_size = LORA_FEC_DATA_SIZE
+        profile_size = LORA_FEC_PROFILE_SIZE
     nodes = {}
 
     for air_id, (radio, (application, device_id)) in enumerate(NODES.items()):
@@ -147,18 +170,18 @@ def test_requests(build_dirs, start_node, scan: str, coding: str):
         # A short request with a short answer
         tag += 1
         read_uid = bytes([ALP_OP_READ_FILE_DATA, UID_FILE_ID, 0, UID_SIZE])
-        send_request(node, tag, access_class, read_uid)
+        send_request(node, tag, addressee, read_uid)
         answer = wait_for_answer(node, tag)
         assert answered(answer)
         assert file_data(answer) == [(UID_FILE_ID, device_id.to_bytes(UID_SIZE, 'big'))]
 
-        # A long answer: coded with FEC, it is longer than the buffer of either radio
+        # A long answer: at the low rate with FEC, it is longer than the buffer of either radio
         tag += 1
-        size = 58
         read_profiles = b''.join(
-            bytes([ALP_OP_READ_FILE_DATA, ACCESS_PROFILE_FILE_ID + i, 0, size]) for i in range(3)
+            bytes([ALP_OP_READ_FILE_DATA, ACCESS_PROFILE_FILE_ID + i, 0, profile_size])
+            for i in range(3)
         )
-        send_request(node, tag, access_class, read_profiles)
+        send_request(node, tag, addressee, read_profiles)
         answer = wait_for_answer(node, tag)
         assert answered(answer)
         profiles = file_data(answer)
@@ -166,16 +189,16 @@ def test_requests(build_dirs, start_node, scan: str, coding: str):
             ACCESS_PROFILE_FILE_ID + i for i in range(3)
         ]
         for _, data in profiles:
-            assert len(data) == size
+            assert len(data) == profile_size
             assert data[0] == CHANNEL_HEADERS[coding]
 
         # A long request, which is acknowledged
         tag += 1
-        data = bytes((tag * 31 + i * 7) & 0xFF for i in range(DATA_SIZES[scan]))
+        data = bytes((tag * 31 + i * 7) & 0xFF for i in range(data_size))
         send_request(
             node,
             tag,
-            access_class,
+            addressee,
             bytes([ALP_OP_RETURN_FILE_DATA, DATA_FILE_ID, 0]) + alp_length(len(data)) + data,
         )
         assert answered(wait_for_answer(node, tag))

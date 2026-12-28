@@ -111,6 +111,26 @@ static void from_peer(const struct emul *target, uint32_t freq_hz, uint32_t bitr
 	(void)RADIO_EMUL(air_receive)(radio_emul, 1U, freq_hz, bitrate, data, len, RSSI_DBM);
 }
 
+static void lora_from_radio(const struct emul *target, uint32_t freq_hz,
+			    const struct sx127x_emul_lora_params *params, const uint8_t *data,
+			    size_t len, void *user_data)
+{
+	ARG_UNUSED(target);
+	ARG_UNUSED(user_data);
+
+	(void)PEER_EMUL(air_receive_lora)(peer_emul, 1U, freq_hz, params, data, len, RSSI_DBM);
+}
+
+static void lora_from_peer(const struct emul *target, uint32_t freq_hz,
+			   const struct sx127x_emul_lora_params *params, const uint8_t *data,
+			   size_t len, void *user_data)
+{
+	ARG_UNUSED(target);
+	ARG_UNUSED(user_data);
+
+	(void)RADIO_EMUL(air_receive_lora)(radio_emul, 1U, freq_hz, params, data, len, RSSI_DBM);
+}
+
 static uint16_t sync_word(const struct link_case *link, phy_syncword_class_t syncword_class)
 {
 	if (syncword_class == PHY_SYNCWORD_CLASS0) {
@@ -519,6 +539,64 @@ ZTEST(sub_iot_phy_link, test_flood_sent)
 	}
 }
 
+/* LoRa frames, each way: one LoRa packet with the same coded bytes */
+ZTEST(sub_iot_phy_link, test_lora_frames)
+{
+	static const struct link_case cases[] = {
+		{PHY_CLASS_LORA, PHY_CODING_PN9},
+		{PHY_CLASS_LORA, PHY_CODING_FEC_PN9},
+	};
+	static const uint16_t lengths[] = {10U, 63U, 124U};
+	/* The default factory settings */
+	struct lora_modem_config config = {
+		.frequency = 863100000U,
+		.bandwidth = BW_125_KHZ,
+		.datarate = SF_9,
+		.coding_rate = CR_4_5,
+		.preamble_len = 8U,
+		.tx_power = 10,
+		.packet_crc_disable = true,
+	};
+
+	peer_stop();
+	RADIO_EMUL(set_lora_tx_callback)(radio_emul, lora_from_radio, NULL);
+	PEER_EMUL(set_lora_tx_callback)(peer_emul, lora_from_peer, NULL);
+	ARRAY_FOR_EACH_PTR(cases, link) {
+		node.link = link;
+		ARRAY_FOR_EACH(lengths, i) {
+			uint16_t len = lengths[i];
+
+			set_frame(node.data, len);
+			node.len = len;
+			node.eta = 0U;
+			config.tx = false;
+			zassert_ok(lora_config(peer, &config));
+			other.rx_len = 0U;
+			k_sem_reset(&peer_rx_sem);
+			zassert_ok(lora_recv_async(peer, peer_recv_cb, UINT_TO_POINTER(1U)));
+			node_run(node_send);
+			zassert_ok(k_sem_take(&peer_rx_sem, K_SECONDS(3)), "Coding %d: %u bytes",
+				   link->coding, len);
+			zassert_ok(k_sem_take(&node_tx_sem, K_SECONDS(1)));
+			decode_frame(link, other.rx_data, other.rx_len);
+			check_frame(other.rx_data, len);
+			zassert_ok(lora_recv_async(peer, NULL, NULL));
+
+			set_frame(other.tx_data, len);
+			other.tx_len = code_frame(link, other.tx_data, len);
+			node_run(node_listen);
+			config.tx = true;
+			zassert_ok(lora_config(peer, &config));
+			zassert_ok(lora_send(peer, other.tx_data, other.tx_len));
+			zassert_ok(k_sem_take(&node_rx_sem, K_SECONDS(1)), "Coding %d: %u bytes",
+				   link->coding, len);
+			zassert_equal(node.received->hw_radio_packet.length, len);
+			check_frame(node.received->hw_radio_packet.data, len);
+			node_run(node_free_received);
+		}
+	}
+}
+
 static size_t add_preamble(const struct link_case *link, phy_syncword_class_t syncword_class,
 			   uint8_t *out)
 {
@@ -709,6 +787,8 @@ static void link_after(void *fixture)
 	peer_stop();
 	RADIO_EMUL(set_tx_callback)(radio_emul, NULL, NULL);
 	PEER_EMUL(set_tx_callback)(peer_emul, NULL, NULL);
+	RADIO_EMUL(set_lora_tx_callback)(radio_emul, NULL, NULL);
+	PEER_EMUL(set_lora_tx_callback)(peer_emul, NULL, NULL);
 #if RADIO_IS_SX1262
 	sx126x_emul_set_cmd_callback(radio_emul, NULL, NULL);
 #endif
