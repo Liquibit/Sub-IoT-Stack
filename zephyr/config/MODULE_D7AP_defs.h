@@ -32,8 +32,8 @@
 
 /*
  * The start-up time background advertising leaves receivers, without a TCXO start-up time: 3 by
- * default, with which floods last as long as with Sub-IoT. Receivers start their scan early by
- * their own start-up time, FG_SCAN_STARTUP_TIME.
+ * default, as with Sub-IoT. Receivers start their scan early by their own start-up time,
+ * FG_SCAN_STARTUP_TIME.
  */
 #define BG_ADV_FG_SCAN_STARTUP_TIME                                                                \
 	DIV_ROUND_UP(CONFIG_SUB_IOT_D7AP_FG_SCAN_STARTUP_MS * 1024, 1000)

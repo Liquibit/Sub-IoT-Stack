@@ -38,6 +38,9 @@
 #define SYNC_LEN        2U
 #define FG_PREAMBLE_LEN 4U
 
+/* Scheduling period of the devices an advertising flood wakes up, in ticks */
+#define FLOOD_TSCHED 500U
+
 static const struct emul *const radio_emul = EMUL_DT_GET(RADIO_NODE);
 
 /* Frame long enough to stop the radio while it is on air: about 170 ms at 9.6 kbps */
@@ -790,6 +793,7 @@ ZTEST(sub_iot_phy, test_advertising_flood)
 	uint8_t pn9_seq[BACKGROUND_FRAME_LENGTH] = {0};
 	uint16_t last_eta = UINT16_MAX;
 	unsigned int frames = 0U;
+	int32_t covered;
 	int32_t gap;
 	size_t period = 0U;
 	size_t last_pos = 0U;
@@ -804,7 +808,7 @@ ZTEST(sub_iot_phy, test_advertising_flood)
 	frame.coding = PHY_CODING_PN9;
 	frame.dll_header[0] = 0x11U;
 	frame.dll_header[1] = 0x22U;
-	frame.eta = 500U;
+	frame.eta = FLOOD_TSCHED;
 	len = expected_frame(expected);
 	pn9_encode(pn9_seq, sizeof(pn9_seq));
 
@@ -862,6 +866,14 @@ ZTEST(sub_iot_phy, test_advertising_flood)
 	/* About 500 ms of frames of about 13 bytes at 9.6 kbps */
 	zassert_true(frames > 20U, "%u background frames", frames);
 	zassert_true(last_eta < 30U, "Last ETA %u", last_eta);
+
+	/*
+	 * A device that scanned right before the flood scans again Tsched later, and still finds
+	 * a whole frame, with 2 bytes of its preamble
+	 */
+	covered = (int32_t)(((last_pos - SYNC_LEN - 2U) * 8U * 1024U) / air.bitrate);
+	zassert_true(covered >= (int32_t)FLOOD_TSCHED, "Last frame %d ticks after the start",
+		     covered);
 }
 
 static void bg_scan_on_stack(void *arg)

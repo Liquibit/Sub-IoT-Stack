@@ -160,8 +160,11 @@ detectors, receiver bandwidths and transmit gain offset come from the factory se
   ``CONFIG_SUB_IOT_D7AP_FG_SCAN_STARTUP_MS`` and the TCXO start-up time: 3 ticks by default without
   a TCXO start-up time, as with Sub-IoT, and 8 with the 5 ms that the devicetree gives the
   CMWX1ZZABZ and LoRa-E5 modules. A background frame announcing less time than that is dropped, so
-  such a receiver follows fewer of the last frames of a flood than a Sub-IoT device. Advertising
-  floods last as long as with Sub-IoT, without the TCXO start-up time.
+  such a receiver follows fewer of the last frames of a flood than a Sub-IoT device.
+* Advertising floods last one background frame longer than with Sub-IoT, 21 ticks at low rate with
+  FEC. A background scan that starts within a frame needs the whole next one, which a flood of
+  Sub-IoT can lack at its end: a device whose scan falls there misses the request. The TCXO start-up
+  time of the receivers is not included.
 * The DLL status file, stored in EEPROM once every 100 scans, is written after the receiver is
   started. A device running the Sub-IoT driver writes it before, which takes more than 13 ms on an
   STM32L0, and misses the responses that start meanwhile. A responder which decodes a frame while it

@@ -251,11 +251,10 @@ config SUB_IOT_D7AP_FG_SCAN_STARTUP_MS
 	  the devicetree. A scan for a frame that background frames announce
 	  starts this much earlier, the TCXO start-up time included, and an
 	  advertising flood lasts this much longer, without it. The default
-	  gives the 3 timer ticks of the Sub-IoT stack, with which advertising
-	  floods last as long as those of devices running it. A TCXO start-up
-	  time of 5 ms makes scans start 8 ticks early. The time to cover
-	  depends on the radio, its driver and its bus: it is about 1 ms on
-	  an STM32L072 at 32 MHz with an SX1276 on an 8 MHz SPI bus.
+	  gives the 3 timer ticks of the Sub-IoT stack. A TCXO start-up time
+	  of 5 ms makes scans start 8 ticks early. The time to cover depends
+	  on the radio, its driver and its bus: it is about 1 ms on an
+	  STM32L072 at 32 MHz with an SX1276 on an 8 MHz SPI bus.
 
 config SUB_IOT_D7AP_TX_POWER_MAX
 	int "Highest transmit power, in dBm"

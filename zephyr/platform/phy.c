@@ -278,7 +278,8 @@ static struct {
 /* Background advertising in progress */
 static struct {
 	uint8_t dll_header[BACKGROUND_DLL_HEADER_LENGTH];
-	/* Start time of the foreground frame */
+	/* Time from the start of the transmission to the foreground frame, and when it is due */
+	timer_tick_t duration;
 	timer_tick_t fg_start;
 	phy_tx_config_t config;
 } bg_adv;
@@ -1703,7 +1704,9 @@ static int bg_adv_start(void)
 
 	sub_iot_phy_coder_init(&tx_stream.coder, NULL, 0U, false);
 	tx_stream_start(TX_MODE_BG_ADV);
+	/* From here on, the time the radio took to be set up does not shorten the flood */
 	tx_stream.start = timer_get_counter_value();
+	bg_adv.fg_start = tx_stream.start + bg_adv.duration;
 	eta = bg_adv_eta(tx_stream.on_air + bg_frame_coded_len(channel));
 	if (eta >= 1) {
 		tx_stream_bg_frame((uint16_t)MIN(eta, UINT16_MAX));
@@ -1755,12 +1758,15 @@ error_t phy_send_packet_with_advertising(hw_radio_packet_t *packet, phy_tx_confi
 		return SUCCESS;
 	}
 
-	/* Tadv = Tsched + Ttx + Tfg_startup + Tcalc, as Sub-IoT */
+	/*
+	 * Tadv = Tsched + 2 * Ttx + Tfg_startup + Tcalc. A background scan that starts within a
+	 * background frame needs the whole next one. With a single Ttx, as Sub-IoT, the last one
+	 * can start before a device has scanned: up to 23 ms before, at the low rate with FEC.
+	 */
 	bg_duration = phy_calculate_tx_duration(channel->channel_header.ch_class,
 						channel->channel_header.ch_coding,
 						BACKGROUND_FRAME_LENGTH, false);
-	bg_adv.fg_start = timer_get_counter_value() + eta + bg_duration +
-			  BG_ADV_FG_SCAN_STARTUP_TIME + BG_ADV_TCALC;
+	bg_adv.duration = eta + (2U * bg_duration) + BG_ADV_FG_SCAN_STARTUP_TIME + BG_ADV_TCALC;
 
 	state = STATE_BG_ADV;
 	if (bg_adv_start() < 0) {
