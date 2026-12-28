@@ -232,6 +232,24 @@ static void set_access_class(uint8_t access_class)
 		      SUCCESS);
 }
 
+/* Task of the Sub-IoT thread: take all ALP commands, or free them */
+static void take_commands_task(void *arg)
+{
+	alp_layer_free_commands();
+	if (arg != NULL) {
+		while (alp_layer_command_alloc(false, false) != NULL) {
+		}
+	}
+}
+
+static void take_commands(bool take)
+{
+	zassert_equal(sched_post_task_prio(&take_commands_task, MAX_PRIORITY,
+					   UINT_TO_POINTER(take ? 1U : 0U)),
+		      SUCCESS);
+	k_msleep(10);
+}
+
 void bootstrap(void *arg)
 {
 	static alp_init_args_t init_args = {.alp_command_completed_cb = command_completed};
@@ -251,6 +269,7 @@ void bootstrap(void *arg)
 	alp_layer_init(&init_args, false);
 	(void)sched_register_task(&own_request_task);
 	(void)sched_register_task(&access_class_task);
+	(void)sched_register_task(&take_commands_task);
 	k_sem_give(&stack_ready);
 }
 
@@ -437,6 +456,24 @@ ZTEST(sub_iot_dialog, test_own_request_during_dialog)
 	check_alive();
 }
 
+/*
+ * A request received while all ALP commands are in use is dropped. It is not acknowledged, so
+ * that the requester does not take it as processed, and the same request is answered later.
+ */
+ZTEST(sub_iot_dialog, test_request_without_free_command)
+{
+	const struct frame_exchange dropped = {COMMAND(RETURN_DATA)};
+	const struct frame_exchange retried = {COMMAND(RETURN_DATA), RESPONSE(TRP_ACK, 5, 0)};
+
+	take_commands(true);
+	do_exchange(&dropped);
+	take_commands(false);
+	check_silence(DIALOG_TIMEOUT);
+
+	do_exchange(&retried);
+	check_alive();
+}
+
 static void check_asleep(void)
 {
 	/* Long before the next scan */
@@ -494,7 +531,8 @@ static void dialog_after(void *fixture)
 {
 	ARG_UNUSED(fixture);
 
-	/* In case a test failed with the other access class */
+	/* In case a test failed without free commands, or with the other access class */
+	(void)sched_post_task_prio(&take_commands_task, MAX_PRIORITY, NULL);
 	(void)sched_post_task_prio(&access_class_task, MAX_PRIORITY, UINT_TO_POINTER(ACCESS_CLASS));
 	k_msleep(10);
 }

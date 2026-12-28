@@ -114,6 +114,9 @@ static bool command_from_d7ap(uint8_t* payload, uint8_t len, d7ap_session_result
     alp_interface_status_t d7_status = serialize_session_result_to_alp_interface_status(&result);
     alp_command_t* command = alp_layer_command_alloc(false, false);
     if (command == NULL) {
+        log_print_error_string("D7AP command dropped, no ALP command available");
+        // Not a success: true announces a response payload, which never comes. The stack then sends nothing, while
+        // false makes it acknowledge the request, and the requester would take the dropped command as received.
         return true;
     }
     
