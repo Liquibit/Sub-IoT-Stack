@@ -9,4 +9,6 @@ common:
   integration_platforms:
     - native_sim
 tests:
-  sub_iot.dialog: {}
+  sub_iot.dialog:
+    # The last test has the stack restart, which is a kernel panic here
+    ignore_faults: true

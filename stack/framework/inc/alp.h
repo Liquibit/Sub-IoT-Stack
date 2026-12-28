@@ -39,6 +39,7 @@
 #include "dae.h"
 
 #include "fifo.h"
+#include "timer.h"
 
 #include "modules_defs.h"
 
@@ -310,8 +311,14 @@ typedef struct {
 } alp_interface_t;
 
 // TODO internal struct, only expose opaque struct to users?
-typedef struct {
+typedef struct alp_command {
     bool is_active;
+    bool is_queued; // waiting to be processed
+    bool is_forward_completed; // the interface is done with this command, only the result has to be reported
+    bool is_waiting_for_tag; // forwarded over an interface without transactions, which may never answer
+    bool has_request; // this is a response to `request`, which is NULL when that command is freed already
+    struct alp_command* request;
+    timer_tick_t forward_time;
     bool is_response;
     bool respond_when_completed;
     bool is_response_completed;

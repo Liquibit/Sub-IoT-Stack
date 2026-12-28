@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "debug.h"
+#include "hwsystem.h"
 #include "ng.h"
 
 #include "alp.h"
@@ -89,14 +90,53 @@ static uint8_t next_tag_id = 0;
 static fifo_t command_fifo;
 static alp_command_t* command_fifo_buffer[MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT];
 
+// A command which is forwarded over an interface without transactions only completes when the other side responds with
+// its tag. This is longer than any response period this stack asks for, and only used when no command is free.
+#define TAG_RESPONSE_TIMEOUT (90 * TIMER_TICKS_PER_SEC)
+
+// All commands in use for this long, without a single one being freed, is not a matter of load
+#define COMMANDS_STUCK_TIMEOUT (180 * TIMER_TICKS_PER_SEC)
+
+// one to process, and one for its response
+_Static_assert(MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT >= 2, "ALP needs at least 2 commands");
+
+static bool commands_exhausted = false;
+static timer_tick_t commands_exhausted_time;
+
+static bool queue_command(alp_command_t* command)
+{
+    if(fifo_put(&command_fifo, (uint8_t*)&command, sizeof(alp_command_t*)) != SUCCESS)
+        return false;
+
+    command->is_queued = true;
+    error_t e = sched_post_task_prio(&process_async, MIN_PRIORITY, NULL);
+    return (e == SUCCESS) || (e == -EALREADY);
+}
+
+static void unqueue_command(alp_command_t* command)
+{
+    alp_command_t* queued;
+    for(uint16_t n = fifo_get_size(&command_fifo) / sizeof(alp_command_t*); n > 0; n--) {
+        fifo_pop(&command_fifo, (uint8_t*)&queued, sizeof(alp_command_t*));
+        if(queued != command)
+            fifo_put(&command_fifo, (uint8_t*)&queued, sizeof(alp_command_t*));
+    }
+}
+
 static void free_command(alp_command_t* command) {
   DPRINT("!!! Free cmd %02x %p", command->trans_id, command);
+  if(command->is_queued)
+    unqueue_command(command);
+
+  for(uint8_t i = 0; i < MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT; i++) {
+    if(commands[i].request == command)
+      commands[i].request = NULL;
+  }
+
   memset(command, 0, sizeof (alp_command_t));
   command->is_active = false;
   fifo_init(&command->alp_command_fifo, command->alp_command, ALP_PAYLOAD_MAX_SIZE);
-
-  if (fifo_get_size(&command_fifo) > 0)
-    sched_post_task_prio(&process_async, MIN_PRIORITY, NULL);
+  commands_exhausted = false;
 }
 
 void alp_layer_free_commands()
@@ -106,27 +146,87 @@ void alp_layer_free_commands()
   }
 }
 
-alp_command_t* alp_layer_command_alloc(bool with_tag_request, bool always_respond)
+static alp_command_t* alloc_command(uint8_t min_free_count)
 {
-    for (uint8_t i = 0; i < MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT; i++) {
-        if (commands[i].is_active == false) {
-            commands[i].is_active = true;
-            DPRINT("alloc cmd %p in slot %i", &commands[i], i);
-            if (with_tag_request) {
-                next_tag_id++;
-                if(!alp_append_tag_request_action(&commands[i], next_tag_id, always_respond))
-                    return NULL;
-
-                commands[i].tag_id = next_tag_id;
-            }
-
-            return &(commands[i]);
+    alp_command_t* command = NULL;
+    uint8_t free_count = 0;
+    for(uint8_t i = 0; i < MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT; i++) {
+        if(!commands[i].is_active) {
+            free_count++;
+            if(command == NULL)
+                command = &commands[i];
         }
     }
 
-    DPRINT("Could not alloc command, all %i reserved slots active", MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT);
-    
-    return NULL;
+    if(free_count < min_free_count)
+        return NULL;
+
+    DPRINT("alloc cmd %p", command);
+    command->is_active = true;
+    return command;
+}
+
+static void signal_command_completed(alp_itf_id_t origin_itf_id, uint8_t tag_id, bool success)
+{
+    if((origin_itf_id == ALP_ITF_ID_HOST) && (init_args != NULL) && (init_args->alp_command_completed_cb != NULL))
+        init_args->alp_command_completed_cb(tag_id, success);
+}
+
+static bool free_unanswered_commands()
+{
+    bool freed = false;
+    for(uint8_t i = 0; i < MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT; i++) {
+        if(commands[i].is_waiting_for_tag && !commands[i].is_forward_completed
+           && (timer_get_current_time_difference(commands[i].forward_time) >= TAG_RESPONSE_TIMEOUT)) {
+            log_print_error_string("no response to the command with tag %i, forwarded over itf %i", commands[i].tag_id, commands[i].forward_itf_id);
+            alp_itf_id_t origin_itf_id = commands[i].origin_itf_id;
+            uint8_t tag_id = commands[i].tag_id;
+            free_command(&commands[i]);
+            signal_command_completed(origin_itf_id, tag_id, false);
+            freed = true;
+        }
+    }
+
+    return freed;
+}
+
+// Safety net: a device which never has a free command again does not answer anymore, while its watchdog is still fed
+static void check_commands_stuck()
+{
+    if(!commands_exhausted) {
+        commands_exhausted = true;
+        commands_exhausted_time = timer_get_counter_value();
+    } else if(timer_get_current_time_difference(commands_exhausted_time) >= COMMANDS_STUCK_TIMEOUT) {
+        log_print_error_string("all %i commands are stuck, restarting", MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT);
+        assert(false);
+        hw_reset(); // when asserts are disabled
+    }
+}
+
+alp_command_t* alp_layer_command_alloc(bool with_tag_request, bool always_respond)
+{
+    // The last free command is reserved for process_async(), which needs one to process any other
+    alp_command_t* command = alloc_command(2);
+    if((command == NULL) && free_unanswered_commands())
+        command = alloc_command(2);
+
+    if(command == NULL) {
+        DPRINT("Could not alloc command, all %i reserved slots active", MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT);
+        check_commands_stuck();
+        return NULL;
+    }
+
+    if(with_tag_request) {
+        next_tag_id++;
+        if(!alp_append_tag_request_action(command, next_tag_id, always_respond)) {
+            free_command(command);
+            return NULL;
+        }
+
+        command->tag_id = next_tag_id;
+    }
+
+    return command;
 }
 
 bool alp_layer_command_free(alp_command_t* command)
@@ -173,7 +273,7 @@ static alp_command_t* get_request_command(uint8_t tag_id, uint8_t itf_id)
 
 static alp_command_t* alp_layer_get_command_by_transid(uint16_t trans_id, uint8_t itf_id) {
   for(uint8_t i = 0; i < MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT; i++) {
-    if(commands[i].forward_itf_id == itf_id && commands[i].trans_id == trans_id && commands[i].is_active) {
+    if(commands[i].forward_itf_id == itf_id && commands[i].trans_id == trans_id && commands[i].is_active && !commands[i].is_forward_completed) {
         DPRINT("command trans Id %i in slot %i\n", trans_id, i);
         return &(commands[i]);
     }
@@ -214,6 +314,23 @@ static alp_status_codes_t alp_translate_error(int rc)
         return ALP_STATUS_UNKNOWN_ERROR;
     }
 }
+
+// Report the result of a forwarded command. The command itself is queued for this: that takes no free command, and the
+// responses which are received already are processed first.
+static void complete_command(alp_command_t* command, error_t error, alp_interface_status_t* status)
+{
+    if(command->is_forward_completed)
+        return;
+
+    command->is_forward_completed = true;
+    command->is_response_completed = true;
+    if(error != SUCCESS)
+        command->is_response_error = true;
+    command->origin_itf_status = *status;
+    fifo_clear(&command->alp_command_fifo);
+    queue_command(command);
+}
+
 static void itf_clear_commands(uint8_t itf_id)
 {
     DPRINT("Clear commands for itf %d", itf_id);
@@ -222,11 +339,26 @@ static void itf_clear_commands(uint8_t itf_id)
             if(commands[i].is_active && (commands[i].forward_itf_id == itf_id))
             {
                 DPRINT("clear command with tag: %i", commands[i].tag_id);
-                error_t err = ALP_STATUS_ITF_STOPPED;
-                alp_interface_status_t empty_itf_status = { .itf_id = commands[i].forward_itf_id, .len = 0 };
-                alp_layer_forwarded_command_completed(commands[i].trans_id, &err, &empty_itf_status, true);
+                alp_interface_status_t empty_itf_status = { .itf_id = itf_id, .len = 0 };
+                complete_command(&commands[i], ALP_STATUS_ITF_STOPPED, &empty_itf_status);
             }
         }
+}
+
+static void stop_current_interface()
+{
+    interface_deinit deinit = current_itf_deinit;
+    if(deinit == NULL)
+        return;
+
+    current_itf_deinit = NULL;
+    deinit();
+
+    // clean up all alp commands associated with the interface, the control file may contain another one already
+    for(uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
+        if(interfaces[i] && (interfaces[i]->deinit == deinit))
+            itf_clear_commands(interfaces[i]->itf_id);
+    }
 }
 
 static void itf_ctrl_file_callback(uint8_t file_id)
@@ -243,23 +375,14 @@ static void itf_ctrl_file_callback(uint8_t file_id)
         };
     }
     if (current_itf_ctrl.action == ITF_STOP) {
-        if (!current_itf_deinit)
-            return;
-        current_itf_deinit();
-        current_itf_deinit = NULL;
-
-        // clean up all alp commands associated with the interface
-        itf_clear_commands(current_itf_ctrl.interface);
+        stop_current_interface();
     } else {
         for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
             if(interfaces[i] && (interfaces[i]->itf_id == current_itf_ctrl.interface)) {
                 if (interfaces[i]->unique && interfaces[i]->init) {
-                    if (current_itf_deinit) {
-                        if (interfaces[i]->deinit == current_itf_deinit) // interface is already inited
-                            return;
-                        else
-                            current_itf_deinit();
-                    }
+                    if (interfaces[i]->deinit == current_itf_deinit) // interface is already inited
+                        return;
+                    stop_current_interface();
                     err = interfaces[i]->init();
                     current_itf_deinit = interfaces[i]->deinit;
                     if(err < 0) {
@@ -632,25 +755,20 @@ static alp_status_codes_t process_op_stop_itf(alp_action_t* action, authenticati
     return write_itf_command(ITF_STOP, origin_auth);
 }
 
-static bool forward_command(alp_command_t* command, alp_interface_config_t* itf_config)
+// The command is freed when the interface completes it, or here when that will not happen
+static void forward_command(alp_command_t* command, alp_interface_config_t* itf_config)
 {
-    alp_interface_status_t empty_itf_status = { .itf_id = 0, .len = 0 };
+    alp_interface_status_t empty_itf_status = { .itf_id = command->forward_itf_id, .len = 0 };
 
     for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
         if (interfaces[i] && (command->forward_itf_id == interfaces[i]->itf_id)) {
             if(interfaces[i]->unique) {
                 if(current_itf_ctrl.action == ITF_STOP) {
-                    command->trans_id = command->tag_id;
-                    error_t err = ALP_STATUS_ITF_STOPPED;
-                    empty_itf_status.itf_id = command->forward_itf_id;
-                    alp_layer_forwarded_command_completed(command->trans_id, &err, &empty_itf_status, true);
+                    complete_command(command, ALP_STATUS_ITF_STOPPED, &empty_itf_status);
                     log_print_error_string("tried to forward something over a unique itf while stack stop is active");
-                    return true;
+                    return;
                 } else if(interfaces[i]->deinit != current_itf_deinit) {
-                    if(current_itf_deinit) {
-                        current_itf_deinit();
-                        itf_clear_commands(current_itf_ctrl.interface);
-                    }
+                    stop_current_interface();
                     interfaces[i]->init();
                     current_itf_deinit = interfaces[i]->deinit;
 
@@ -659,32 +777,36 @@ static bool forward_command(alp_command_t* command, alp_interface_config_t* itf_
                 }
             }
             uint16_t forwarded_alp_size = fifo_get_size(&command->alp_command_fifo);
-            if(forwarded_alp_size > ALP_PAYLOAD_MAX_SIZE)
-                return false;
-
-            fifo_pop(&command->alp_command_fifo, command->alp_command, forwarded_alp_size);
+            fifo_pop(&command->alp_command_fifo, alp_data, forwarded_alp_size);
             DPRINT("Forwarding command:");
-            DPRINT_DATA(command->alp_command, forwarded_alp_size);
-            int expected_response_length = alp_get_expected_response_length(command);
-            if(expected_response_length < 0)
-                return false;
-            command->forward_itf_id = itf_config->itf_id;
-            error_t error = interfaces[i]->send_command(command->alp_command, forwarded_alp_size, expected_response_length, &command->trans_id, itf_config);
-            if (command->trans_id == 0)
-                command->trans_id = command->tag_id; // interface does not provide transaction tracking, using tag_id
-
+            DPRINT_DATA(alp_data, forwarded_alp_size);
+            // TODO alp_get_expected_response_length() of the forwarded actions. This has always been 0, and it determines
+            // the response period, which the devices in the field rely on
+            uint8_t expected_response_length = 0;
+            error_t error = interfaces[i]->send_command(alp_data, forwarded_alp_size, expected_response_length, &command->trans_id, itf_config);
             if (error) {
                 DPRINT("transmit returned error %d", error);
-                empty_itf_status.itf_id = command->forward_itf_id;
-                alp_layer_forwarded_command_completed(command->trans_id, &error, &empty_itf_status, true);
+                complete_command(command, error, &empty_itf_status);
+            } else if (command->trans_id == 0) {
+                // the interface does not provide transaction tracking, using tag_id
+                if (command->is_tag_requested) {
+                    command->trans_id = command->tag_id;
+                    command->is_waiting_for_tag = true;
+                    command->forward_time = timer_get_counter_value();
+                } else {
+                    // no response can refer to this command
+                    alp_itf_id_t origin_itf_id = command->origin_itf_id;
+                    free_command(command);
+                    signal_command_completed(origin_itf_id, 0, true);
+                }
             }
 
-            DPRINT("forwarded over interface %02X", command->forward_itf_id);
-            return true;
+            DPRINT("forwarded over interface %02X", interfaces[i]->itf_id);
+            return;
         }
     }
-    DPRINT("interface %02X not registered, can therefore not be forwarded");
-    return false;
+    DPRINT("interface %02X not registered, can therefore not be forwarded", command->forward_itf_id);
+    complete_command(command, ALP_STATUS_WRONG_OPERAND_FORMAT, &empty_itf_status);
 }
 
 static alp_interface_t* find_interface(uint8_t itf_id)
@@ -736,6 +858,7 @@ static void process_async(void* arg)
     if (fifo_pop(&command_fifo, (void*)&command, sizeof(alp_command_t*)) != SUCCESS) {
         return;
     }
+    command->is_queued = false;
 
     if (fifo_get_size(&command_fifo) > 0) {
         sched_post_task_prio(&process_async, MIN_PRIORITY, 0);
@@ -744,12 +867,8 @@ static void process_async(void* arg)
     DPRINT("process command");
     DPRINT_DATA(command->alp_command, fifo_get_size(&command->alp_command_fifo));
     alp_interface_config_t forward_interface_config;
-    alp_command_t* resp_command = alp_layer_command_alloc(false, false);
-    if(resp_command == NULL) {
-        log_print_error_string("process async: alloc command failed for the response command, retrying later");
-        fifo_put(&command_fifo, (uint8_t*)&command, sizeof(alp_command_t*));
-        return;
-    }
+    alp_command_t* resp_command = alloc_command(1); // alp_layer_command_alloc() always leaves this one free
+    assert(resp_command != NULL);
     static alp_action_t action;
     bool error = false;
 
@@ -855,8 +974,7 @@ static void process_async(void* arg)
 
         if (command->forward_itf_id != ALP_ITF_ID_HOST) {
             if (!command->is_response) {
-                if (!forward_command(command, &forward_interface_config))
-                    free_command(command);
+                forward_command(command, &forward_interface_config);
                 free_command(resp_command); // command itself will be free-ed when interface responds with this command
                                             // with correct tag
                 return;
@@ -870,8 +988,7 @@ static void process_async(void* arg)
     if (command->use_d7aactp) {
         DPRINT("Using D7AActP, transmit response to the configured interface");
         resp_command->forward_itf_id = command->d7aactp_interface_config.itf_id;
-        if (!forward_command(resp_command, &command->d7aactp_interface_config))
-            free_command(resp_command);
+        forward_command(resp_command, &command->d7aactp_interface_config);
         free_command(command);
         return;
     }
@@ -879,10 +996,16 @@ static void process_async(void* arg)
     
     DPRINT("command is_response %i , tag_id %i, completed %i, error %i, ori itf id %i, resp when completed %i\n",
             command->is_response, command->tag_id, command->is_response_completed, command->is_response_error, command->origin_itf_id, command->respond_when_completed);
-    if (command->is_response) {
+    if (command->is_response || command->is_forward_completed) {
         // when the command is an async response to a preceding request we first find the original request and send the response to the origin itf
-        // find original request
-        alp_command_t* request_command = get_request_command(command->tag_id, command->origin_itf_id);
+        // find original request, by its tag when the response is a command by itself: other requests may use the same tag
+        alp_command_t* request_command;
+        if (command->is_forward_completed)
+            request_command = command;
+        else if (command->has_request)
+            request_command = command->request;
+        else
+            request_command = get_request_command(command->tag_id, command->origin_itf_id);
         if(request_command == NULL) { //we have no request, clean up
             log_print_error_string("process_async: found no request command for response command with tag %i and origin itf %i", command->tag_id, command->origin_itf_id);
             free_command(command);
@@ -913,12 +1036,18 @@ static void process_async(void* arg)
         }
 
         if (command->is_response_completed) {
-            if (request_command->origin_itf_id == ALP_ITF_ID_HOST && (init_args != NULL) && (init_args->alp_command_completed_cb != NULL)) {
-                init_args->alp_command_completed_cb(request_command->tag_id, !command->is_response_error);
-            }
+            alp_itf_id_t origin_itf_id = request_command->origin_itf_id;
+            uint8_t tag_id = request_command->tag_id;
+            bool success = !command->is_response_error && !request_command->is_response_error;
 
+            // free all of them first, the application may send its next command from the callback
             DPRINT("free orig req cmd");
-            free_command(request_command);
+            free_command(resp_command);
+            free_command(command);
+            if (request_command != command)
+                free_command(request_command);
+            signal_command_completed(origin_itf_id, tag_id, success);
+            return;
         }
     } else {
         if (resp_command->is_unsollicited) {
@@ -972,14 +1101,11 @@ bool alp_layer_process(alp_command_t* command)
     }
     
     // add to fifo for later processing
-    if(fifo_put(&command_fifo, (uint8_t*)&command, sizeof(alp_command_t*)) != SUCCESS) {
+    if(!queue_command(command)) {
         free_command(command);
         return false;
     }
-    error_t e = sched_post_task_prio(&process_async, MIN_PRIORITY, NULL);
-    if((e != SUCCESS) && (e != -EALREADY))
-        return false;
-    
+
     return (expected_response_length > 0);
 }
 
@@ -997,22 +1123,28 @@ void alp_layer_forwarded_command_completed(uint16_t trans_id, error_t* error, al
         return;
     }
     DPRINT("resp for tag %i\n", command->tag_id);
+    if(command_completed) {
+        complete_command(command, *error, status);
+        return;
+    }
+
+    // an intermediate status: the command is not completed without it either
     alp_command_t* resp = alp_layer_command_alloc(false, false);
     if(resp == NULL) {
-        log_print_error_string("forwarded command completed failed as alloc of resp command failed");
-        free_command(command);
+        log_print_error_string("status of forwarded command dropped as alloc of resp command failed");
         return;
     }
     error_t err = SUCCESS;
     err += !alp_append_interface_status(resp, status);
-    err += !alp_append_tag_response_action(resp, command->tag_id, command_completed, *error != SUCCESS);
+    err += !alp_append_tag_response_action(resp, command->tag_id, false, *error != SUCCESS);
 
     if(err != SUCCESS) {
-        log_print_error_string("forwarded command completed failed as alp appends failed on resp command");
+        log_print_error_string("status of forwarded command dropped as alp appends failed on resp command");
         free_command(resp);
-        free_command(command);
         return;
     }
+    resp->has_request = true;
+    resp->request = command;
     alp_layer_process(resp);
 }
 
@@ -1028,7 +1160,8 @@ void alp_layer_received_response(uint16_t trans_id, uint8_t* payload, uint8_t pa
     alp_command_t* resp = alp_layer_command_alloc(false, false);
     if(resp == NULL) {
         log_print_error_string("received response failed as alloc of resp command failed");
-        free_command(command);
+        if(payload_length > 0)
+            command->is_response_error = true; // reported when the command completes
         return;
     }
     error_t err;
@@ -1039,9 +1172,11 @@ void alp_layer_received_response(uint16_t trans_id, uint8_t* payload, uint8_t pa
     if(err != SUCCESS) {
         log_print_error_string("received response failed as alp appends failed on resp command");
         free_command(resp);
-        free_command(command);
+        command->is_response_error = true; // reported when the command completes
         return;
     }
+    resp->has_request = true;
+    resp->request = command;
     alp_layer_process(resp);
 }
 

@@ -279,8 +279,8 @@ static void flush_fifos()
     if (ret == EPERM)
     {
         // this is probably because no further encryption is possible (frame counter reaches the maximum value)
-        // TODO return an error code to the application?
         DPRINT("Request sending is not allowed likely because frame counter reaches its maximum value");
+        d7atp_signal_transmission_failure(); // completes the request, as failed
     }
 }
 
@@ -821,6 +821,9 @@ void d7asp_signal_transaction_terminated()
     if (d7asp_state == D7ASP_STATE_SLAVE_WAITING_RESPONSE)
     {
         // the time window to respond is expired, so it is not possible to send a response anymore
+        packet_queue_free_packet(current_response_packet);
+        current_response_packet = NULL;
+
         if (current_master_session.state == D7ASP_MASTER_SESSION_ACTIVE)
             switch_state(D7ASP_STATE_SLAVE_PENDING_MASTER);
         else

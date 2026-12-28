@@ -360,8 +360,13 @@ menu "Application Layer Protocol"
 config SUB_IOT_ALP_MAX_ACTIVE_COMMAND_COUNT
 	int "Maximum number of active ALP commands"
 	default 8
+	range 2 64
 	help
-	  ALP commands processed at the same time, each with its buffers.
+	  ALP commands processed at the same time, each with its buffers. One
+	  is reserved to process the others. A command which is forwarded
+	  to an interface stays active until that interface completes it, and
+	  each response received in the meantime needs one as well: use at
+	  least 4 for a device which receives requests while it sends its own.
 
 config SUB_IOT_ALP_LOCK_KEY_FILES
 	bool "Lock the key files"

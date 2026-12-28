@@ -237,18 +237,19 @@ error_t d7ap_stack_send(uint8_t client_id, d7ap_session_config_t* config, uint8_
                         uint8_t len, uint8_t expected_response_length, uint16_t *trans_id)
 {
 
-    // When an application response is expected, forward the payload directly to the current D7A session
+    // Without configuration this is the response the current D7A session is waiting for. With a configuration it is a
+    // request of its own, also when it happens to be sent while a response is expected.
     // TODO how to filter by client Id since we don't know to which client the request is addressed?
-    if (d7ap_stack_state == D7AP_STACK_STATE_WAIT_APP_ANSWER)
+    if (config == NULL)
     {
+        // the response period has expired
+        if (d7ap_stack_state != D7AP_STACK_STATE_WAIT_APP_ANSWER)
+            return EINVAL;
+
         DPRINT("[D7AP] sending response");
         DPRINT_DATA(payload, len);
         return (d7asp_send_response(payload, len));
     }
-
-    // without configuration this is a response, of which the response period has expired
-    if (config == NULL)
-        return EINVAL;
 
     // the configuration may come from a forward action received over the air
     if (config->addressee.ctrl.nls_method > AES_CCM_32)

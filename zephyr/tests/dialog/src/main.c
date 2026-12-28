@@ -16,6 +16,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/ztest.h>
+#include <zephyr/ztest_error_hook.h>
 
 #include "alp_layer.h"
 #include "bootstrap.h"
@@ -57,6 +58,10 @@
 
 /* Longer than a response period, shorter than a listen period */
 #define FRAME_INTERVAL K_MSEC(2100)
+/* The ALP layer gives up on a command forwarded over an interface without transactions */
+#define TAG_TIMEOUT    K_SECONDS(91)
+/* The ALP layer restarts the device when no command was freed for this time */
+#define STUCK_TIMEOUT  K_SECONDS(181)
 /* Longer than any dialog */
 #define DIALOG_TIMEOUT K_SECONDS(10)
 
@@ -88,6 +93,10 @@ struct frame_body {
 	      __VA_ARGS__)
 
 #define FILE_DATA_ID 0x40U
+#define FORWARD_D7AP(resp_mode)                                                                    \
+	ALP_OP_FORWARD, ALP_ITF_ID_D7ASP, resp_mode, 0, ID_TYPE_NOID << 4, ACCESS_CLASS
+#define FORWARD_SILENT ALP_OP_FORWARD, SILENT_ITF_ID
+#define REQUEST_TAG(tag) (ALP_OP_REQUEST_TAG | BIT(7)), tag
 #define READ_UID     ALP_OP_READ_FILE_DATA, D7A_FILE_UID_FILE_ID, 0, D7A_FILE_UID_SIZE
 #define RETURN_UID   ALP_OP_RETURN_FILE_DATA, D7A_FILE_UID_FILE_ID, 0, D7A_FILE_UID_SIZE, DEVICE_UID
 #define RETURN_DATA  ALP_OP_RETURN_FILE_DATA, FILE_DATA_ID, 0, 1, 7
@@ -99,6 +108,8 @@ struct frame_body {
 
 /* Interface status action */
 #define ALP_INTERFACE_STATUS (ALP_OP_STATUS | BIT(6))
+/* Interface of the test, without transactions: it takes the commands and never answers */
+#define SILENT_ITF_ID        ALP_ITF_ID_BLE
 /* Not the ID of an ALP interface */
 #define UNKNOWN_ITF_ID       0x42
 
@@ -178,6 +189,7 @@ struct air_frame {
 K_MSGQ_DEFINE(sent_frames, sizeof(struct air_frame), 4, 8);
 K_MSGQ_DEFINE(completions, sizeof(bool), 8, 1);
 static K_SEM_DEFINE(stack_ready, 0, 1);
+static k_tid_t stack_thread;
 
 static const struct emul *const radio_emul = EMUL_DT_GET(DT_ALIAS(lora0));
 /* Preamble and sync word */
@@ -190,19 +202,25 @@ static void command_completed(uint8_t tag_id, bool success)
 	(void)k_msgq_put(&completions, &success, K_NO_WAIT);
 }
 
+/* Options of the own requests, next to the response mode and the security method */
+#define OWN_REQUEST_NLS(method) ((method) << 8)
+#define OWN_REQUEST_UNTAGGED    BIT(16)
+
 /*
  * Task of the Sub-IoT thread, which owns the stack: send a return file data action to any device,
- * the argument is the response mode. Without a free command, nothing is sent and the test fails.
+ * the argument holds the response mode and the options. Without a free command, nothing is sent and the test fails.
  */
 static void own_request_task(void *arg)
 {
+	uint32_t option = POINTER_TO_UINT(arg);
 	alp_interface_config_d7ap_t config = {
 		.itf_id = ALP_ITF_ID_D7ASP,
-		.d7ap_session_config.qos.qos_resp_mode = POINTER_TO_UINT(arg),
+		.d7ap_session_config.qos.qos_resp_mode = option & 0xffU,
 		.d7ap_session_config.addressee.ctrl.id_type = ID_TYPE_NOID,
+		.d7ap_session_config.addressee.ctrl.nls_method = (option >> 8) & 0xffU,
 		.d7ap_session_config.addressee.access_class = ACCESS_CLASS,
 	};
-	alp_command_t *command = alp_layer_command_alloc(true, true);
+	alp_command_t *command = alp_layer_command_alloc((option & OWN_REQUEST_UNTAGGED) == 0U, true);
 	uint8_t data = 7;
 
 	if (command != NULL) {
@@ -213,9 +231,10 @@ static void own_request_task(void *arg)
 	}
 }
 
-static void send_own_request(d7ap_session_resp_mode_t mode)
+static void send_own_request(uint32_t option)
 {
-	zassert_equal(sched_post_task_prio(&own_request_task, MAX_PRIORITY, UINT_TO_POINTER(mode)),
+	zassert_equal(sched_post_task_prio(&own_request_task, MAX_PRIORITY,
+					   UINT_TO_POINTER(option)),
 		      SUCCESS);
 }
 
@@ -242,6 +261,15 @@ static void take_commands_task(void *arg)
 	}
 }
 
+/* Task of the Sub-IoT thread: take the ALP commands which are free */
+static void take_free_commands_task(void *arg)
+{
+	ARG_UNUSED(arg);
+
+	while (alp_layer_command_alloc(false, false) != NULL) {
+	}
+}
+
 static void take_commands(bool take)
 {
 	zassert_equal(sched_post_task_prio(&take_commands_task, MAX_PRIORITY,
@@ -250,13 +278,111 @@ static void take_commands(bool take)
 	k_msleep(10);
 }
 
+/* Task of the Sub-IoT thread: count the ALP commands the application can use */
+static void count_commands_task(void *arg)
+{
+	alp_command_t *taken[CONFIG_SUB_IOT_ALP_MAX_ACTIVE_COMMAND_COUNT];
+	int count = 0;
+
+	while ((count < ARRAY_SIZE(taken)) &&
+	       ((taken[count] = alp_layer_command_alloc(false, false)) != NULL)) {
+		count++;
+	}
+
+	*(int *)arg = count;
+	while (count > 0) {
+		(void)alp_layer_command_free(taken[--count]);
+	}
+}
+
+/* No command stays in use, one is reserved to process the others */
+static void check_commands_free(void)
+{
+	static int count;
+
+	count = -1;
+	zassert_equal(sched_post_task_prio(&count_commands_task, MAX_PRIORITY, &count), SUCCESS);
+	k_msleep(10);
+	zassert_equal(count, CONFIG_SUB_IOT_ALP_MAX_ACTIVE_COMMAND_COUNT - 1,
+		      "Only %d commands are free", count);
+}
+
+/* Task of the Sub-IoT thread: write the action and the interface to the control file */
+static void control_itf_task(void *arg)
+{
+	uint32_t value = POINTER_TO_UINT(arg);
+	uint8_t data[USER_FILE_ALP_CTRL_SIZE] = {value >> 8, value & 0xffU};
+
+	(void)d7ap_fs_write_file(USER_FILE_ALP_CTRL_FILE_ID, 0, data, sizeof(data), ROOT_AUTH);
+}
+
+static void control_itf(itf_ctrl_action_t action, uint8_t itf_id)
+{
+	zassert_equal(sched_post_task_prio(&control_itf_task, MAX_PRIORITY,
+					   UINT_TO_POINTER((action << 8) | itf_id)),
+		      SUCCESS);
+	k_msleep(10);
+}
+
+/* Task of the Sub-IoT thread: read the frame counter of the network security from its file */
+static void read_frame_counter_task(void *arg)
+{
+	dae_nwl_security_t security = {0};
+
+	(void)d7ap_fs_read_nwl_security(&security);
+	*(uint32_t *)arg = security.frame_counter;
+}
+
+/* Task of the Sub-IoT thread: ztest only accepts a fault of the thread that announced it */
+static void expect_fault_task(void *arg)
+{
+	ARG_UNUSED(arg);
+
+	ztest_set_fault_valid(true);
+}
+
+/* Task of the Sub-IoT thread: use up the frame counter of the network security, or reset it */
+static void frame_counter_task(void *arg)
+{
+	dae_nwl_security_t security = {0};
+
+	(void)d7ap_fs_read_nwl_security(&security);
+	security.frame_counter = POINTER_TO_UINT(arg);
+	(void)d7ap_fs_write_nwl_security(&security);
+}
+
+/* The stack reads the counter when it starts */
+static void set_frame_counter(uint32_t counter)
+{
+	control_itf(ITF_STOP, ALP_ITF_ID_D7ASP);
+	zassert_equal(sched_post_task_prio(&frame_counter_task, MAX_PRIORITY,
+					   UINT_TO_POINTER(counter)),
+		      SUCCESS);
+	k_msleep(10);
+	control_itf(ITF_START, ALP_ITF_ID_D7ASP);
+}
+
+static error_t silent_send(uint8_t *payload, uint8_t len, uint8_t expected_response_len,
+			   uint16_t *trans_id, alp_interface_config_t *config)
+{
+	ARG_UNUSED(payload);
+	ARG_UNUSED(len);
+	ARG_UNUSED(expected_response_len);
+	ARG_UNUSED(trans_id);
+	ARG_UNUSED(config);
+
+	return SUCCESS;
+}
+
 void bootstrap(void *arg)
 {
+	static alp_interface_t silent_itf = {.itf_id = SILENT_ITF_ID, .send_command = silent_send};
 	static alp_init_args_t init_args = {.alp_command_completed_cb = command_completed};
 	dae_access_profile_t profile;
 
 	ARG_UNUSED(arg);
 
+	stack_thread = k_current_get();
 	d7ap_fs_init();
 	(void)d7ap_fs_read_access_class(0, &profile);
 	profile.channel_header_raw = CHANNEL_HEADER;
@@ -270,6 +396,13 @@ void bootstrap(void *arg)
 	(void)sched_register_task(&own_request_task);
 	(void)sched_register_task(&access_class_task);
 	(void)sched_register_task(&take_commands_task);
+	(void)sched_register_task(&take_free_commands_task);
+	(void)sched_register_task(&count_commands_task);
+	(void)sched_register_task(&control_itf_task);
+	(void)sched_register_task(&frame_counter_task);
+	(void)sched_register_task(&read_frame_counter_task);
+	(void)sched_register_task(&expect_fault_task);
+	alp_layer_register_interface(&silent_itf);
 	k_sem_give(&stack_ready);
 }
 
@@ -474,6 +607,230 @@ ZTEST(sub_iot_dialog, test_request_without_free_command)
 	check_alive();
 }
 
+/* Commands which are forwarded for another device, more often than there are ALP commands */
+static const struct forward_case {
+	const char *name;
+	struct frame_body request;
+} forwards[] = {
+	/* The answer comes after the dialog of the request: it cannot be sent */
+	{"d7ap_read_with_ack", COMMAND(FORWARD_D7AP(SESSION_RESP_MODE_NO), READ_UID)},
+	{"d7ap_data_with_ack", COMMAND(FORWARD_D7AP(SESSION_RESP_MODE_NO), RETURN_DATA)},
+	{"d7ap_read_without_ack",
+	 REQUEST(TRP_START, 5, 0, FORWARD_D7AP(SESSION_RESP_MODE_NO), READ_UID)},
+	{"d7ap_tag", COMMAND(FORWARD_D7AP(SESSION_RESP_MODE_NO), REQUEST_TAG(1), RETURN_DATA)},
+	{"d7ap_refused", COMMAND(ALP_OP_FORWARD, ALP_ITF_ID_D7ASP, SESSION_RESP_MODE_NO, 0,
+				 (ID_TYPE_NOID << 4) | (AES_CCM_32 + 1), ACCESS_CLASS, READ_UID)},
+	{"without_transactions", COMMAND(FORWARD_SILENT, READ_UID)},
+	{"without_transactions_tag", COMMAND(FORWARD_SILENT, REQUEST_TAG(1), READ_UID)},
+};
+
+static const char *forward_name(size_t index, const void *value)
+{
+	ARG_UNUSED(index);
+
+	return ((const struct forward_case *)value)->name;
+}
+
+ZTEST_P(sub_iot_dialog, test_repeated_forward)
+{
+	const struct forward_case *forward = ZTEST_GET_PARAM_PTR(struct forward_case);
+	uint8_t body[64];
+
+	zassert_true(forward->request.len <= sizeof(body));
+	memcpy(body, forward->request.data, forward->request.len);
+	for (unsigned int i = 0U; i < (2U * CONFIG_SUB_IOT_ALP_MAX_ACTIVE_COMMAND_COUNT); i++) {
+		/* Another dialog each time */
+		body[DIALOG_OFFSET - 1U] = 0x20U + i;
+		send_frame(body, forward->request.len);
+		k_sleep(DIALOG_TIMEOUT);
+	}
+
+	k_msgq_purge(&sent_frames);
+	check_commands_free();
+	check_alive();
+}
+
+static const struct ztest_param_values forward_values = {
+	.values = forwards,
+	.count = ARRAY_SIZE(forwards),
+	.elem_size = sizeof(forwards[0]),
+	.name_cb = forward_name,
+};
+
+ZTEST_INSTANTIATE_TEST_SUITE_P(forwards, sub_iot_dialog, test_repeated_forward, forward_values);
+
+/* The other side can answer with the tag later, but the device does not wait for it forever */
+ZTEST(sub_iot_dialog, test_forward_waiting_for_tag)
+{
+	uint8_t body[] = {ACCESS_CLASS, DLL_CTRL(ID_TYPE_NOID), NWL_ORIGIN_UID, ACCESS_CLASS,
+			  PEER_UID, TRP_START, 5, 0, REQUEST_TAG(1), FORWARD_SILENT, READ_UID};
+	const struct frame_exchange dropped = {COMMAND(READ_UID)};
+
+	for (unsigned int i = 0U; i < (CONFIG_SUB_IOT_ALP_MAX_ACTIVE_COMMAND_COUNT - 1U); i++) {
+		body[DIALOG_OFFSET - 1U] = 0x20U + i;
+		send_frame(body, sizeof(body));
+		k_msleep(50);
+	}
+
+	do_exchange(&dropped);
+	k_sleep(TAG_TIMEOUT);
+	check_alive();
+	check_commands_free();
+}
+
+/* Two requests with the same tag, of which the second one is refused */
+ZTEST(sub_iot_dialog, test_refused_request_with_same_tag)
+{
+	bool success;
+
+	for (unsigned int i = 0U; i < CONFIG_SUB_IOT_ALP_MAX_ACTIVE_COMMAND_COUNT; i++) {
+		send_own_request(SESSION_RESP_MODE_NO | OWN_REQUEST_UNTAGGED);
+		k_msleep(1);
+		send_own_request(SESSION_RESP_MODE_NO | OWN_REQUEST_UNTAGGED |
+				 OWN_REQUEST_NLS(AES_CCM_32 + 1));
+		zassert_ok(k_msgq_get(&completions, &success, DIALOG_TIMEOUT));
+		zassert_false(success, "The refused request is not reported first");
+		(void)wait_own_request();
+		check_completed();
+	}
+
+	check_commands_free();
+	check_alive();
+}
+
+/* The result of a request does not depend on a free command */
+ZTEST(sub_iot_dialog, test_completion_without_free_command)
+{
+	send_own_request(SESSION_RESP_MODE_NO);
+	k_msleep(1);
+	/* Take the others, the one of the request stays in use */
+	zassert_equal(sched_post_task_prio(&take_free_commands_task, MAX_PRIORITY, NULL), SUCCESS);
+	(void)wait_own_request();
+	check_completed();
+	take_commands(false);
+	check_alive();
+}
+
+/* A request of which no counter is left for the encryption fails, and later ones are sent */
+ZTEST(sub_iot_dialog, test_frame_counter_used_up)
+{
+	bool success;
+
+	set_frame_counter(UINT32_MAX);
+	for (unsigned int i = 0U; i < (CONFIG_SUB_IOT_D7AP_PACKET_QUEUE_SIZE + 1U); i++) {
+		send_own_request(SESSION_RESP_MODE_NO | OWN_REQUEST_NLS(AES_CTR));
+		zassert_ok(k_msgq_get(&completions, &success, DIALOG_TIMEOUT),
+			   "Request not completed");
+		zassert_false(success, "Request sent without a frame counter");
+	}
+
+	set_frame_counter(0U);
+	check_silence(FRAME_INTERVAL);
+	send_own_request(SESSION_RESP_MODE_NO);
+	(void)wait_own_request();
+	check_completed();
+	check_alive();
+	check_commands_free();
+}
+
+static uint32_t stored_frame_counter(void)
+{
+	uint32_t counter = 0U;
+
+	zassert_equal(sched_post_task_prio(&read_frame_counter_task, MAX_PRIORITY, &counter),
+		      SUCCESS);
+	k_msleep(10);
+
+	return counter;
+}
+
+static void send_encrypted_request(void)
+{
+	struct air_frame frame;
+
+	send_own_request(SESSION_RESP_MODE_NO | OWN_REQUEST_NLS(AES_CTR));
+	zassert_ok(k_msgq_get(&sent_frames, &frame, DIALOG_TIMEOUT), "No request sent");
+	check_completed();
+}
+
+/* No frame counter is used twice: the file is ahead of the one in use, also after a restart */
+ZTEST(sub_iot_dialog, test_frame_counter_kept)
+{
+	const uint32_t start = 0x01020304U;
+	uint32_t stored;
+
+	set_frame_counter(start);
+	send_encrypted_request();
+	stored = stored_frame_counter();
+	zassert_true(stored > start, "Counter 0x%08x stored after 0x%08x", stored, start);
+
+	/* Not written again for each frame */
+	send_encrypted_request();
+	zassert_equal(stored_frame_counter(), stored);
+
+	control_itf(ITF_STOP, ALP_ITF_ID_D7ASP);
+	control_itf(ITF_START, ALP_ITF_ID_D7ASP);
+	send_encrypted_request();
+	zassert_true(stored_frame_counter() > stored, "Counters used again after a restart");
+
+	set_frame_counter(0U);
+	check_alive();
+	check_commands_free();
+}
+
+/* Requests in progress fail when the interface stops, whatever interface the file mentions */
+ZTEST(sub_iot_dialog, test_interface_stop)
+{
+	const struct frame_exchange listen = {
+		REQUEST(TRP_START | TRP_TL, 5, 0, TL_8S, RETURN_DATA)};
+	bool success;
+
+	for (unsigned int i = 0U; i < CONFIG_SUB_IOT_ALP_MAX_ACTIVE_COMMAND_COUNT; i++) {
+		/* The request waits for the end of the dialog */
+		do_exchange(&listen);
+		send_own_request(SESSION_RESP_MODE_NO);
+		k_msleep(10);
+		control_itf(ITF_STOP, UNKNOWN_ITF_ID);
+		zassert_ok(k_msgq_get(&completions, &success, K_MSEC(100)));
+		zassert_false(success, "Request sent by a stopped interface");
+		control_itf(ITF_START, ALP_ITF_ID_D7ASP);
+	}
+
+	check_commands_free();
+	check_alive();
+}
+
+/*
+ * Requests of one dialog, of which the first ones are not answered: afterwards the device still
+ * has the packets to send a request and to receive its response
+ */
+ZTEST(sub_iot_dialog, test_unanswered_requests_in_dialog)
+{
+	uint8_t body[] = {ACCESS_CLASS, DLL_CTRL(ID_TYPE_NOID), NWL_ORIGIN_UID, ACCESS_CLASS,
+			  PEER_UID, TRP_START | TRP_TL | TRP_ACK, 5, 0, TL_8S, TC_2S, RETURN_DATA};
+	uint8_t response[] = {ACCESS_CLASS, DLL_CTRL(ID_TYPE_UID), DEVICE_UID, NWL_ORIGIN_UID,
+			      ACCESS_CLASS, PEER_UID, TRP_ACK, 0, 0};
+	struct air_frame request;
+
+	take_commands(true);
+	for (unsigned int i = 0U; i < (CONFIG_SUB_IOT_D7AP_PACKET_QUEUE_SIZE + 2U); i++) {
+		body[DIALOG_OFFSET] = i;
+		send_frame(body, sizeof(body));
+		check_silence(FRAME_INTERVAL);
+	}
+
+	take_commands(false);
+	check_silence(DIALOG_TIMEOUT);
+
+	send_own_request(SESSION_RESP_MODE_ANY);
+	request = wait_own_request();
+	memcpy(&response[sizeof(response) - 2U], &request.data[DIALOG_OFFSET], 2U);
+	k_sleep(K_MSEC(5));
+	send_frame(response, sizeof(response));
+	check_completed();
+	check_alive();
+}
+
 static void check_asleep(void)
 {
 	/* Long before the next scan */
@@ -538,3 +895,27 @@ static void dialog_after(void *fixture)
 }
 
 ZTEST_SUITE(sub_iot_dialog, NULL, dialog_setup, dialog_before, dialog_after, NULL);
+
+/*
+ * Last suite: a device of which no command is ever freed again does not answer, so it restarts.
+ * Requests alone do not get it there within the timeout.
+ */
+ZTEST(sub_iot_stuck, test_restart_without_free_commands)
+{
+	const struct frame_exchange dropped = {COMMAND(READ_UID)};
+
+	take_commands(true);
+	do_exchange(&dropped);
+	k_sleep(K_SECONDS(150));
+	do_exchange(&dropped);
+
+	k_sleep(STUCK_TIMEOUT);
+	zassert_equal(sched_post_task_prio(&expect_fault_task, MAX_PRIORITY, NULL), SUCCESS);
+	k_msleep(10);
+	send_frame(dropped.request.data, dropped.request.len);
+	k_sleep(FRAME_INTERVAL);
+	/* The assertion has stopped the stack, which is a restart in a device */
+	zassert_equal(k_thread_join(stack_thread, K_NO_WAIT), 0, "Still running");
+}
+
+ZTEST_SUITE(sub_iot_stuck, NULL, NULL, NULL, NULL, NULL);
