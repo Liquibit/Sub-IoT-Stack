@@ -5,6 +5,7 @@
 
 from pathlib import Path
 
+import pytest
 from sub_iot_node import (
     ALP_OP_READ_FILE_DATA,
     ALP_OP_REQUEST_TAG,
@@ -23,6 +24,10 @@ MODEM = 'sample.modules.sub_iot.modem'
 DEVICE_ID = 0x00C0FFEE
 UID_FILE_ID = 0x00
 UID_SIZE = 8
+ACCESS_PROFILE_FILE_ID = 0x20
+
+# The buffer for sent frames holds 255 bytes, of which 7 for the header
+MAX_SENT_PAYLOAD = 248
 
 # EOP flag of the request and response tag actions: a tag response at the end of the command
 ALP_CTRL_EOP = 0x80
@@ -85,3 +90,35 @@ def test_modem_reads_uid(build_dirs, start_node, tmp_path: Path):
     assert tags[0].tag_id == tag
     assert tags[0].ctrl & ALP_CTRL_EOP, 'Response not complete'
     assert not tags[0].ctrl & ALP_CTRL_ERR, 'Request failed'
+
+
+@pytest.mark.parametrize('length', [MAX_SENT_PAYLOAD, MAX_SENT_PAYLOAD + 1, 255])
+def test_modem_long_response(build_dirs, start_node, tmp_path: Path, length: int):
+    """A response which does not fit is not sent at all: the next frame is still received."""
+    modem = start_node(
+        'modem',
+        build_dirs[MODEM],
+        [f'--device_id={DEVICE_ID}', f'--eeprom={tmp_path / "modem.bin"}'],
+        open_uart=True,
+    )
+    assert modem.wait_for_frame(lambda f: f.type == FRAME_TYPE_REBOOTED, timeout=10)
+
+    # The response has a tag of 2 bytes, and 4 bytes before the data of each of the 4 files
+    data_size = length - 2 - 4 * 4
+    request = bytes([ALP_OP_REQUEST_TAG | ALP_CTRL_EOP, 1])
+    for i in range(4):
+        size = (data_size + i) // 4
+        request += bytes([ALP_OP_READ_FILE_DATA, ACCESS_PROFILE_FILE_ID + i, 0, size])
+    modem.send(encode_frame(1, FRAME_TYPE_ALP_DATA, request))
+
+    response = modem.wait_for_frame(lambda f: f.type == FRAME_TYPE_ALP_DATA, timeout=2)
+    if length <= MAX_SENT_PAYLOAD:
+        assert response is not None, 'No response'
+        assert len(response.payload) == length
+    else:
+        assert response is None, 'Response longer than the buffer'
+
+    modem.send(encode_frame(2, FRAME_TYPE_PING_REQUEST, bytes([0x01])))
+    assert modem.wait_for_frame(lambda f: f.type == FRAME_TYPE_PING_RESPONSE, timeout=5), (
+        'No ping response'
+    )

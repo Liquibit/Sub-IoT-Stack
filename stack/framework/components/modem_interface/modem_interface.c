@@ -731,7 +731,7 @@ error_t modem_interface_transfer_bytes(uint8_t* bytes, uint8_t length, serial_me
   DPRINT_DATA(bytes, length);
    
   start_atomic();
-  if((sizeof(modem_interface_tx_buffer) - fifo_get_size(&modem_interface_tx_fifo)) >= (uint8_t) (SERIAL_FRAME_HEADER_SIZE + length))
+  if((sizeof(modem_interface_tx_buffer) - fifo_get_size(&modem_interface_tx_fifo)) >= (size_t) (SERIAL_FRAME_HEADER_SIZE + length))
   {
     request_pending = true;
     fifo_put(&modem_interface_tx_fifo, (uint8_t*) &frame_header, SERIAL_FRAME_HEADER_SIZE);
