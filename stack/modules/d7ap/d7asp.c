@@ -183,6 +183,8 @@ static void schedule_current_session() {
     assert(current_master_session.state >= D7ASP_MASTER_SESSION_PENDING);
 
     DPRINT("Re-schedule immediately the current session");
+    // it may already be posted: a second run would send the request again during its transmission
+    timer_cancel_event(&current_session_timer);
     current_session_timer.next_event = 0;
     int rtc = timer_add_event(&current_session_timer);
     assert(rtc == SUCCESS);
@@ -195,6 +197,13 @@ static void start_send_deadline() {
     session_wait_timer.next_event = SEND_DEADLINE;
     error_t rtc = timer_add_event(&session_wait_timer);
     assert(rtc == SUCCESS);
+}
+
+void d7asp_signal_listen_period_expired()
+{
+    // flush_fifos() may have left the session pending for this period
+    if (d7asp_state == D7ASP_STATE_PENDING_MASTER)
+        schedule_current_session();
 }
 
 static void flush_fifos()
@@ -213,6 +222,15 @@ static void flush_fifos()
        current_master_session.state != D7ASP_MASTER_SESSION_PENDING_DORMANT_TRIGGERED) {
       DPRINT("No sessions in pending or active state, skipping");
       return;
+    }
+
+    // The other side announced a request, and an own one would end the scan for it. The session goes on after that dialog,
+    // in d7asp_signal_listen_period_expired(), or at its deadline when the scan ended in another way.
+    if (d7asp_state == D7ASP_STATE_PENDING_MASTER && current_master_session.state == D7ASP_MASTER_SESSION_PENDING
+        && d7anp_is_foreground_scanning())
+    {
+        DPRINT("Wait for the announced request first");
+        return;
     }
 
     bool is_triggered_dormant_session = (current_master_session.state == D7ASP_MASTER_SESSION_PENDING_DORMANT_TRIGGERED);
@@ -393,8 +411,9 @@ static void send_deadline_expired()
 {
     if (d7asp_state == D7ASP_STATE_PENDING_MASTER)
     {
-        // it is sent now, unless a request of another device is processed first
+        // it is sent now, unless a request of another device is processed or awaited first
         start_send_deadline();
+        schedule_current_session();
         return;
     }
 

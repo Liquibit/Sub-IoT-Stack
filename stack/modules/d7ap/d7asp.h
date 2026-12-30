@@ -111,6 +111,11 @@ void d7asp_signal_dialog_terminated();
  */
 void d7asp_signal_transaction_terminated();
 
+/**
+ * @brief Called by TP to signal that no request came in the listen period announced by another device
+ */
+void d7asp_signal_listen_period_expired();
+
 #endif /* D7ASP_H_ */
 
 /** @}*/

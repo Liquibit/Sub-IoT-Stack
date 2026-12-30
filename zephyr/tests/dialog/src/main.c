@@ -1414,6 +1414,46 @@ ZTEST(sub_iot_dialog, test_sleep_after_request_in_listen_period)
 	check_alive();
 }
 
+/*
+ * The peer announces a request in its response: an own request waits for it, and is sent after that
+ * dialog, or at the end of the listen period when nothing comes.
+ */
+ZTEST(sub_iot_dialog, test_own_request_after_announced_request)
+{
+	uint8_t announcement[] = {
+		ACCESS_CLASS, DLL_CTRL(ID_TYPE_UID), DEVICE_UID, NWL_ORIGIN_UID, ACCESS_CLASS,
+		PEER_UID, TRP_START | TRP_TL | TRP_ACK, 0, 0, TL_8S,
+	};
+	const struct frame_exchange announced = {
+		REQUEST(TRP_START | TRP_ACK, 6, 0, TC_2S, READ_UID),
+		RESPONSE(TRP_ACK, 6, 0, RETURN_UID)};
+	struct air_frame response = make_frame(announced.response.data, announced.response.len);
+	struct air_frame request;
+	struct air_frame frame;
+
+	for (int i = 0; i < 2; i++) {
+		send_own_request(SESSION_RESP_MODE_ANY);
+		request = wait_own_request();
+		memcpy(&announcement[sizeof(announcement) - 3U], &request.data[DIALOG_OFFSET], 2U);
+		k_msleep(5);
+		send_frame(announcement, sizeof(announcement));
+		check_completed();
+
+		send_own_request(SESSION_RESP_MODE_NO);
+		check_silence(FRAME_INTERVAL);
+		if (i == 0) {
+			send_frame(announced.request.data, announced.request.len);
+			zassert_ok(k_msgq_get(&sent_frames, &frame, FRAME_INTERVAL), "No response");
+			zassert_mem_equal(frame.data, response.data, response.len);
+		}
+		(void)wait_own_request();
+		check_completed();
+	}
+
+	check_alive();
+	check_commands_free();
+}
+
 /* The response comes at a random time in the response period */
 ZTEST(sub_iot_dialog, test_long_response_period)
 {

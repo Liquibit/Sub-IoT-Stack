@@ -82,6 +82,7 @@ void d7anp_signal_transmission_failure();
 void d7anp_signal_packet_transmitted(packet_t* packet);
 void d7anp_process_received_packet(packet_t* packet);
 void d7anp_set_foreground_scan_timeout(timer_tick_t timeout);
+bool d7anp_is_foreground_scanning();
 void d7anp_start_foreground_scan();
 void d7anp_stop_foreground_scan();
 uint8_t d7anp_auth_len(packet_t* packet);

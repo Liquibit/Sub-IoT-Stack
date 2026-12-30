@@ -192,6 +192,11 @@ void d7anp_start_foreground_scan()
     }
 }
 
+bool d7anp_is_foreground_scanning()
+{
+    return d7anp_state == D7ANP_STATE_FOREGROUND_SCAN;
+}
+
 void d7anp_set_foreground_scan_timeout(timer_tick_t timeout)
 {
     DPRINT("Set FG scan timeout = %i", timeout);
