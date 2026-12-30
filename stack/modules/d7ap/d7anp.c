@@ -69,9 +69,10 @@ static dae_nwl_security_t NGDEF(_security_state);
 /*
  * A frame counter may never be used twice, also not after a reset. Writing the file for each frame
  * would wear out the storage and take time in the middle of a dialog, so the file is this many
- * frames ahead: it holds the first counter which may not be used before it is written again.
+ * frames ahead: it holds the first counter which may not be used before it is written again. A node which sends every
+ * 20 seconds then writes it about once per day. Each restart skips the rest: the counter is enough for a million of them.
  */
-#define FRAME_COUNTER_RESERVED 256
+#define FRAME_COUNTER_RESERVED 4096
 static uint32_t frame_counter_stored;
 #define security_state NG(_security_state)
 
@@ -280,8 +281,12 @@ void d7anp_init()
     set_key(D7A_FILE_NWL_SECURITY_KEY);
 
     /* Read the NWL security parameters */
-    d7ap_fs_read_nwl_security(&security_state);
-    frame_counter_stored = security_state.frame_counter;
+    dae_nwl_security_t stored = security_state;
+    d7ap_fs_read_nwl_security(&stored);
+    // when only the interface was restarted, go on with the counter in use: the one of the file is far ahead
+    if (stored.key_counter != security_state.key_counter || stored.frame_counter != frame_counter_stored)
+        security_state = stored;
+    frame_counter_stored = stored.frame_counter;
     DPRINT("Initial Key counter %d", security_state.key_counter);
     DPRINT("Initial Frame counter %ld", security_state.frame_counter);
     /* Read the NWL security state of the successfully decrypted and authenticated devices */

@@ -87,7 +87,9 @@
 
 /* Position of the dialog and transaction IDs in a frame to any device, with the length byte */
 #define DIALOG_OFFSET 14U
-/* The same in a frame to one device, after its UID */
+/* Frame counter in an encrypted frame to any device, after the key counter */
+#define FRAME_COUNTER_OFFSET 14U
+/* The dialog ID in a frame to one device, after its UID */
 #define UNICAST_DIALOG_OFFSET (DIALOG_OFFSET + D7A_FILE_UID_SIZE)
 
 /* Frame without its length byte and CRC */
@@ -994,13 +996,16 @@ static uint32_t stored_frame_counter(void)
 	return counter;
 }
 
-static void send_encrypted_request(void)
+/* Return the frame counter, which follows the address of the sender and the key counter */
+static uint32_t send_encrypted_request(void)
 {
 	struct air_frame frame;
 
 	send_own_request(SESSION_RESP_MODE_NO | OWN_REQUEST_NLS(AES_CTR));
 	zassert_ok(k_msgq_get(&sent_frames, &frame, DIALOG_TIMEOUT), "No request sent");
 	check_completed();
+
+	return sys_get_be32(&frame.data[FRAME_COUNTER_OFFSET]);
 }
 
 /* No frame counter is used twice: the file is ahead of the one in use, also after a restart */
@@ -1010,18 +1015,24 @@ ZTEST(sub_iot_dialog, test_frame_counter_kept)
 	uint32_t stored;
 
 	set_frame_counter(start);
-	send_encrypted_request();
+	zassert_equal(send_encrypted_request(), start);
 	stored = stored_frame_counter();
 	zassert_true(stored > start, "Counter 0x%08x stored after 0x%08x", stored, start);
 
 	/* Not written again for each frame */
-	send_encrypted_request();
+	zassert_equal(send_encrypted_request(), start + 1U);
 	zassert_equal(stored_frame_counter(), stored);
 
+	/* Also not when only the interface restarts, as when an application changes interface */
 	control_itf(ITF_STOP, ALP_ITF_ID_D7ASP);
 	control_itf(ITF_START, ALP_ITF_ID_D7ASP);
-	send_encrypted_request();
-	zassert_true(stored_frame_counter() > stored, "Counters used again after a restart");
+	zassert_equal(send_encrypted_request(), start + 2U, "Counter lost or used again");
+	zassert_equal(stored_frame_counter(), stored);
+
+	/* A restart of the device starts at the counter in the file, as does another file */
+	set_frame_counter(stored + 1U);
+	zassert_equal(send_encrypted_request(), stored + 1U);
+	zassert_true(stored_frame_counter() > (stored + 1U), "Counters used again after a restart");
 
 	set_frame_counter(0U);
 	check_alive();
