@@ -1,0 +1,35 @@
+common:
+  tags:
+    - sub-iot
+  modules:
+    - sub-iot
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim
+tests:
+  sub_iot.storage.nvs:
+    extra_dtc_overlay_files:
+      - nvs.overlay
+    extra_configs:
+      - CONFIG_FLASH=y
+      - CONFIG_NVS=y
+      # The test cuts the power and breaks the flash
+      - CONFIG_FLASH_SIMULATOR_CALLBACKS=y
+      # Start every run with an erased flash, as on the first boot of a device
+      - CONFIG_NATIVE_EXTRA_CMDLINE_ARGS="--flash_in_ram"
+  sub_iot.storage.nvs.no_cache:
+    extra_dtc_overlay_files:
+      - nvs.overlay
+    extra_configs:
+      - CONFIG_FLASH=y
+      - CONFIG_NVS=y
+      - CONFIG_NVS_LOOKUP_CACHE=n
+      - CONFIG_FLASH_SIMULATOR_CALLBACKS=y
+      - CONFIG_NATIVE_EXTRA_CMDLINE_ARGS="--flash_in_ram"
+  sub_iot.storage.eeprom:
+    extra_dtc_overlay_files:
+      - eeprom.overlay
+    extra_configs:
+      - CONFIG_EEPROM=y

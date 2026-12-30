@@ -17,11 +17,13 @@ menuconfig SUB_IOT
 if SUB_IOT
 
 DT_CHOSEN_SUB_IOT_EEPROM := zephyr,sub-iot-eeprom
+DT_CHOSEN_SUB_IOT_STORAGE_PARTITION := zephyr,sub-iot-storage-partition
 DT_CHOSEN_SUB_IOT_UART := zephyr,sub-iot-uart
 
 config SUB_IOT_WORKQ_STACK_SIZE
 	int "Stack size of the Sub-IoT work queue"
 	default 4096 if 64BIT
+	default 2560 if SUB_IOT_FS_STORAGE_NVS
 	default 1536
 	help
 	  Stack size of the work queue running the Sub-IoT stack. All stack
@@ -160,6 +162,8 @@ config SUB_IOT_FS_DISABLE_PERMISSIONS
 choice SUB_IOT_FS_STORAGE
 	prompt "Permanent storage back end"
 	default SUB_IOT_FS_STORAGE_EEPROM if $(dt_chosen_enabled,$(DT_CHOSEN_SUB_IOT_EEPROM))
+	default SUB_IOT_FS_STORAGE_NVS \
+		if $(dt_chosen_enabled,$(DT_CHOSEN_SUB_IOT_STORAGE_PARTITION))
 	default SUB_IOT_FS_STORAGE_RAM
 
 config SUB_IOT_FS_STORAGE_EEPROM
@@ -171,6 +175,22 @@ config SUB_IOT_FS_STORAGE_EEPROM
 	  EEPROM selected by the zephyr,sub-iot-eeprom chosen node. The
 	  default system files are written to it when it holds no valid file
 	  system or one created from different default files.
+
+config SUB_IOT_FS_STORAGE_NVS
+	bool "Flash (NVS)"
+	depends on NVS
+	depends on $(dt_chosen_enabled,$(DT_CHOSEN_SUB_IOT_STORAGE_PARTITION))
+	select NVS_DATA_CRC
+	imply NVS_LOOKUP_CACHE
+	help
+	  Keep the file system metadata and the permanent files in RAM, and
+	  store each change of them in the flash partition selected by the
+	  zephyr,sub-iot-storage-partition chosen node, with Non-Volatile
+	  Storage (NVS). The partition is for the file system only. The default
+	  system files are used when it holds no file system or one created
+	  from different default files. The lookup cache of NVS takes 512 bytes
+	  of RAM by default. Without it, a write that starts a new flash sector
+	  takes much longer.
 
 config SUB_IOT_FS_STORAGE_RAM
 	bool "RAM"

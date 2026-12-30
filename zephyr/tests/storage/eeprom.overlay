@@ -1,0 +1,16 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	chosen {
+		zephyr,sub-iot-eeprom = &test_eeprom;
+	};
+
+	/* Its driver is in src/test_eeprom.c */
+	test_eeprom: test-eeprom {
+		compatible = "vnd,test-eeprom";
+		size = <DT_SIZE_K(6)>;
+	};
+};

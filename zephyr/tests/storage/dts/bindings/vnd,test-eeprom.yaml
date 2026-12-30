@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+# SPDX-License-Identifier: Apache-2.0
+
+description: EEPROM in RAM whose reads and writes can fail, see src/test_eeprom.c
+
+compatible: "vnd,test-eeprom"
+
+include: eeprom-base.yaml

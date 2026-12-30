@@ -1,0 +1,16 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	chosen {
+		zephyr,sub-iot-storage-partition = &storage_partition;
+	};
+};
+
+/* As the flash of an STM32WL */
+&flash0 {
+	erase-block-size = <2048>;
+	write-block-size = <8>;
+};
