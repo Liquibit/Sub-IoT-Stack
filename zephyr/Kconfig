@@ -60,7 +60,7 @@ config SUB_IOT_SCHEDULER_MAX_TASKS
 	  Maximum number of tasks that can be registered with the Sub-IoT
 	  task scheduler, by the stack and the application. Each task can
 	  also have a pending timer event, and takes 28 bytes. The stack
-	  registers up to 18 tasks with the D7AP layer and the serial
+	  registers up to 19 tasks with the D7AP layer and the serial
 	  modem interface.
 
 config SUB_IOT_APP_NAME

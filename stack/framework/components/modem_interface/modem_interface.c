@@ -43,8 +43,6 @@
 #include "log.h"
 
 
-#define RX_BUFFER_SIZE 256
-
 #define TX_FIFO_FLUSH_CHUNK_SIZE 10 // at a baudrate of 115200 this ensures completion within 1 ms
                                     // TODO baudrate dependent
 
@@ -66,9 +64,6 @@ static bool modem_interface_timeout_active;
 static timer_tick_t modem_interface_timeout_start_time;
 #endif
 
-static uint8_t rx_buffer[RX_BUFFER_SIZE];
-static fifo_t rx_fifo;
-
 #if defined(FRAMEWORK_LOG_ENABLED) && defined(FRAMEWORK_MODEM_INTERFACE_LOG_ENABLED)
   #define DPRINT(...) log_print_string(__VA_ARGS__)
   #define DPRINT_DATA(...) log_print_data(__VA_ARGS__)
@@ -86,14 +81,29 @@ static fifo_t rx_fifo;
 #define SERIAL_FRAME_TYPE 3
 #define SERIAL_FRAME_CRC1   5
 #define SERIAL_FRAME_CRC2   6
+#define SERIAL_FRAME_MAX_SIZE (SERIAL_FRAME_HEADER_SIZE + UINT8_MAX) // the length field is one byte
 
-#define MODEM_INTERFACE_TX_FIFO_SIZE 255
+// both buffers hold the longest frame
+#define RX_BUFFER_SIZE SERIAL_FRAME_MAX_SIZE
+static uint8_t rx_buffer[RX_BUFFER_SIZE];
+static fifo_t rx_fifo;
+
+// Number of bytes at the start of rx_fifo which the bytes behind them do not continue: bytes were lost
+// in between, or the other party stopped sending. Do not wait for the rest of a frame which starts there.
+static volatile uint16_t rx_interrupted_size = 0;
+
+// The other party sends a frame without pauses, apart from the delays of its scheduler, its buffers or a USB
+// adapter. The rest of a frame does not come anymore once nothing is received for this time, up to twice as long.
+#define RX_FRAME_TIMEOUT TIMER_TICKS_PER_SEC
+static volatile bool rx_active = false; // a byte was received since the last timeout
+static bool rx_timeout_scheduled = false;
+
+#define MODEM_INTERFACE_TX_FIFO_SIZE SERIAL_FRAME_MAX_SIZE
 static uint8_t modem_interface_tx_buffer[MODEM_INTERFACE_TX_FIFO_SIZE];
 static fifo_t modem_interface_tx_fifo;
 static bool request_pending = false;
 
-uint8_t header[SERIAL_FRAME_HEADER_SIZE];
-static uint8_t payload_len = 0;
+static uint8_t header[SERIAL_FRAME_HEADER_SIZE];
 static uint8_t packet_up_counter = 0;
 static uint8_t packet_down_counter = 0;
 static pin_id_t uart_state_pin;
@@ -101,7 +111,6 @@ static pin_id_t target_uart_state_pin;
 static volatile uint8_t target_uart_state_isr_count;
 
 static bool modem_listen_uart_inited = false;
-static bool parsed_header = false;
 
 static cmd_handler_t alp_handler;
 static cmd_handler_t ping_response_handler;
@@ -182,13 +191,14 @@ static void release_receiver()
  */
 static void flush_modem_interface_tx_fifo(void *arg) 
 {
-  uint8_t len = fifo_get_size(&modem_interface_tx_fifo);
+  uint16_t len = fifo_get_size(&modem_interface_tx_fifo);
 
 #ifdef HAL_UART_USE_DMA_TX
   // when using DMA we transmit the whole FIFO at once
   uint8_t buffer[MODEM_INTERFACE_TX_FIFO_SIZE];
   fifo_pop(&modem_interface_tx_fifo, buffer, len);
   uart_send_bytes(uart, buffer, len);
+  sched_post_task(&process_rx_fifo); // waits until everything is sent
 #elif defined(FRAMEWORK_MODEM_INTERFACE_USE_DMA)
   //Execute atomic, otherwise there is a chance that the DMA complete callback is called during execution of this code.
   // If that would happen a DMA transfer with length 0 is started which will not trigger a complete callback
@@ -232,6 +242,8 @@ static void flush_modem_interface_tx_fifo(void *arg)
     release_receiver();
 #ifdef FRAMEWORK_MODEM_INTERFACE_USE_INTERRUPT_LINES
     sched_post_task(&execute_state_machine);
+#else
+    sched_post_task(&process_rx_fifo); // waits until everything is sent
 #endif
   } 
   else 
@@ -326,6 +338,7 @@ static void execute_state_machine()
 #ifdef FRAMEWORK_MODEM_INTERFACE_USE_DMA
       size_t received_bytes = uart_stop_read_bytes_via_DMA(uart);
       fifo_init_filled(&rx_fifo, rx_buffer, received_bytes, RX_BUFFER_SIZE);
+      rx_interrupted_size = 0;
 #endif
       sched_post_task(&process_rx_fifo);
       if(request_pending) {
@@ -437,24 +450,15 @@ static void execute_state_machine()
 #endif
 }
 
-/** @Brief Check package counter and crc
+/** @Brief Check crc and package counter
  *  When the crc is correct, bytes refers to the checked copy of the payload afterwards:
- *  the UART error callback can clear rx_fifo while the payload is handled, and new bytes then overwrite it.
+ *  the frame can then be removed from rx_fifo before the payload is handled.
  *  @return true when the crc is correct
  */
 static bool verify_payload(fifo_t* bytes, uint8_t* frame_header)
 {
   static uint8_t payload[UINT8_MAX]; // the length field is one byte, statically allocated so this does not end up on stack
   fifo_peek(bytes, payload, 0, frame_header[SERIAL_FRAME_SIZE]);
-
-  //check for missing packages
-  packet_down_counter++;
-  if(frame_header[SERIAL_FRAME_COUNTER]!=packet_down_counter)
-  {
-    //TODO consequence? (save total missing packages?)
-    log_print_string("!!! missed packages: %i",(frame_header[SERIAL_FRAME_COUNTER]-packet_down_counter));
-    packet_down_counter=frame_header[SERIAL_FRAME_COUNTER]; //reset package counter
-  }
 
   DPRINT("RX HEADER: ");
   DPRINT_DATA(frame_header, SERIAL_FRAME_HEADER_SIZE);
@@ -471,6 +475,15 @@ static bool verify_payload(fifo_t* bytes, uint8_t* frame_header)
   }
   else
   {
+    //check for missing packages
+    packet_down_counter++;
+    if(frame_header[SERIAL_FRAME_COUNTER]!=packet_down_counter)
+    {
+      //TODO consequence? (save total missing packages?)
+      log_print_string("!!! missed packages: %i",(frame_header[SERIAL_FRAME_COUNTER]-packet_down_counter));
+      packet_down_counter=frame_header[SERIAL_FRAME_COUNTER]; //reset package counter
+    }
+
     fifo_init_filled(bytes, payload, frame_header[SERIAL_FRAME_SIZE], sizeof(payload));
     return true;
   }
@@ -484,9 +497,8 @@ void modem_interface_clear_handler() {
     modem_interface_disable();
 
     //clear RX
-    parsed_header = false;
-    payload_len = 0;
     fifo_clear(&rx_fifo);
+    rx_interrupted_size = 0;
 
     //clear TX
 #ifdef FRAMEWORK_MODEM_INTERFACE_USE_DMA
@@ -505,114 +517,139 @@ void modem_interface_clear_handler() {
 }
 
 
+/** @Brief Handles an error of the UART, called from its interrupt
+ *  Not logged: this would take longer than the time between two bytes, which are then lost as well.
+ *  A byte with another error is handled by the crc.
+ *  @return void
+ */
 static void uart_error_callback(uart_error_t error) {
-    log_print_string("UART ERROR %i", error);
     if(error == UART_OVERRUN_ERROR) {
-      parsed_header = false;
-      payload_len = 0;
-      fifo_clear(&rx_fifo);
+      start_atomic();
+      rx_interrupted_size = fifo_get_size(&rx_fifo);
+      end_atomic();
     }
 }
 
+/** @Brief Removes bytes from the start of rx_fifo
+ *  @return void
+ */
+static void skip_rx_bytes(uint16_t len)
+{
+  start_atomic();
+  fifo_skip(&rx_fifo, len);
+  rx_interrupted_size = (rx_interrupted_size > len) ? rx_interrupted_size - len : 0;
+  end_atomic();
+}
+
+/** @Brief Stops waiting for the rest of a frame when nothing is received anymore
+ *  Scheduled as long as rx_fifo contains an incomplete frame. It is not rescheduled for every byte, which
+ *  takes too long: it checks whether there was one.
+ *  @return void
+ */
+static void rx_timeout(void *arg)
+{
+  rx_timeout_scheduled = false;
+
+  start_atomic();
+  if(!rx_active)
+    rx_interrupted_size = fifo_get_size(&rx_fifo);
+  rx_active = false;
+  end_atomic();
+
+  sched_post_task(&process_rx_fifo); // schedules the next timeout when the frame is still incomplete
+}
+
 /** @Brief Processes received uart data
- * The UART error callback can clear rx_fifo, parsed_header and payload_len at any time outside the atomic sections.
- * 1) Search for sync bytes (always)
- * 2) get header size and parse header
- * 3) Wait for correct # of bytes (length present in header)
- * 4) Execute crc check and check message counter
- * 5) send to corresponding service (alp, ping service, log service)
+ * The UART interrupt can add bytes to rx_fifo at any time outside the atomic sections, but only this task removes them.
+ * 1) Search for a header: sync bytes and a known message type
+ * 2) Wait for correct # of bytes (length present in header)
+ * 3) Execute crc check and check message counter
+ * 4) send to corresponding service (alp, ping service, log service)
+ * Only a frame with a correct crc is removed as a whole. Otherwise a single byte is skipped, since the length can be wrong
+ * and the next frame can start anywhere behind the first byte.
  *  @return void
  */
 static void process_rx_fifo(void *arg) 
 {
-  if(!parsed_header) 
-  {
-    start_atomic();
-    if(fifo_get_size(&rx_fifo) > SERIAL_FRAME_HEADER_SIZE) 
-    {
-        fifo_peek(&rx_fifo, header, 0, SERIAL_FRAME_HEADER_SIZE);
+#ifndef FRAMEWORK_MODEM_INTERFACE_USE_INTERRUPT_LINES
+  // The answers to several commands may not fit in the tx fifo: handle a command when the answer to the
+  // previous one is sent, flush_modem_interface_tx_fifo() then posts this task again.
+  if(fifo_get_size(&modem_interface_tx_fifo) > 0)
+    return;
+#endif
 
-        if(header[0] != SERIAL_FRAME_SYNC_BYTE || header[1] != SERIAL_FRAME_VERSION) 
-        {
-          fifo_skip(&rx_fifo, 1);
-          end_atomic();
-          DPRINT("skip");
-          parsed_header = false;
-          payload_len = 0;
-          if(fifo_get_size(&rx_fifo) > SERIAL_FRAME_HEADER_SIZE)
-            sched_post_task(&process_rx_fifo);
-          return;
-        }
-        parsed_header = true;
-        fifo_skip(&rx_fifo, SERIAL_FRAME_HEADER_SIZE);
-        payload_len = header[SERIAL_FRAME_SIZE];
-        end_atomic();
-        DPRINT("UART RX, payload size = %i", payload_len);
-        sched_post_task(&process_rx_fifo);
+  bool is_header = true; // as far as received
+  uint16_t frame_size = SERIAL_FRAME_HEADER_SIZE;
+  fifo_t payload_fifo; // subview restricted to the payload, so we can't parse past this packet
+
+  start_atomic();
+  uint16_t size = fifo_get_size(&rx_fifo);
+  if(size >= SERIAL_FRAME_HEADER_SIZE)
+  {
+    fifo_peek(&rx_fifo, header, 0, SERIAL_FRAME_HEADER_SIZE);
+    is_header = header[0] == SERIAL_FRAME_SYNC_BYTE && header[1] == SERIAL_FRAME_VERSION
+                && header[SERIAL_FRAME_TYPE] >= SERIAL_MESSAGE_TYPE_ALP_DATA && header[SERIAL_FRAME_TYPE] <= SERIAL_MESSAGE_TYPE_REBOOTED;
+    frame_size += header[SERIAL_FRAME_SIZE];
+    fifo_init_subview(&payload_fifo, &rx_fifo, SERIAL_FRAME_HEADER_SIZE, header[SERIAL_FRAME_SIZE]); // fails when incomplete
+  }
+  bool is_interrupted = rx_interrupted_size > 0 && rx_interrupted_size < frame_size;
+  end_atomic();
+
+  if(size == 0)
+    return;
+
+  if(is_header && size < frame_size && !is_interrupted)
+  {
+    // wait for the rest of the frame
+    if(!rx_timeout_scheduled)
+      rx_timeout_scheduled = (timer_post_task_delay(&rx_timeout, RX_FRAME_TIMEOUT) == SUCCESS);
+    return;
+  }
+
+  if(is_header && size >= frame_size && verify_payload(&payload_fifo, header))
+  {
+    skip_rx_bytes(frame_size);
+
+    if(header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_ALP_DATA && alp_handler != NULL)
+      alp_handler(&payload_fifo);
+    else if (header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_PING_RESPONSE  && ping_response_handler != NULL)
+      ping_response_handler(&payload_fifo);
+    else if (header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_LOGGING && logging_handler != NULL)
+      logging_handler(&payload_fifo);
+    else if (header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_PING_REQUEST)
+    {
+#ifdef MODULE_ALP
+      // free all alp commands
+      alp_layer_free_commands();
+#endif
+      uint8_t ping_reply[1]={0x02};
+      modem_interface_transfer_bytes(ping_reply,1,SERIAL_MESSAGE_TYPE_PING_RESPONSE);
+    }
+    else if(header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_REBOOTED)
+    {
+      uint8_t reboot_reason = 0;
+      fifo_pop(&payload_fifo, &reboot_reason, 1);
+      DPRINT("target rebooted, reason=%i\n", reboot_reason);
+      if(target_rebooted_cb)
+        target_rebooted_cb(reboot_reason);
     }
     else
-      end_atomic();
+    {
+      DPRINT("!!!FRAME TYPE NOT IMPLEMENTED");
+    }
+
+    // A byte received meanwhile can have posted this task: post it again behind the tasks of the handler,
+    // which have the same priority, so the answer is in the tx fifo before the next command is handled.
+    sched_cancel_task(&process_rx_fifo);
   }
-  else 
+  else
   {
-    // rx_fifo can be bigger than the current serial packet, init a subview fifo
-    // which is restricted to payload_len so we can't parse past this packet.
-    // This fails as long as the payload is not complete.
-    fifo_t payload_fifo;
-    start_atomic();
-    bool payload_complete = parsed_header && (fifo_init_subview(&payload_fifo, &rx_fifo, 0, payload_len) == SUCCESS);
-    end_atomic();
-    if(!payload_complete) {
-      return;
-    }
-    // payload complete, start parsing
-  
-    if(verify_payload(&payload_fifo,header))
-    {
-      if(header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_ALP_DATA && alp_handler != NULL)
-        alp_handler(&payload_fifo);
-      else if (header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_PING_RESPONSE  && ping_response_handler != NULL)
-        ping_response_handler(&payload_fifo);
-      else if (header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_LOGGING && logging_handler != NULL)
-        logging_handler(&payload_fifo);
-      else if (header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_PING_REQUEST)
-      {
-#ifdef MODULE_ALP
-        // free all alp commands
-        alp_layer_free_commands();
-#endif
-        uint8_t ping_reply[1]={0x02};
-        fifo_skip(&payload_fifo,1);
-        modem_interface_transfer_bytes(ping_reply,1,SERIAL_MESSAGE_TYPE_PING_RESPONSE);
-      }
-      else if(header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_REBOOTED)
-      {
-        uint8_t reboot_reason;
-        fifo_pop(&payload_fifo, &reboot_reason, 1);
-        DPRINT("target rebooted, reason=%i\n", reboot_reason);
-        if(target_rebooted_cb)
-          target_rebooted_cb(reboot_reason);
-      }
-      else
-      {
-        fifo_skip(&payload_fifo, payload_len);
-        DPRINT("!!!FRAME TYPE NOT IMPLEMENTED");
-      }
-      start_atomic();
-      if(parsed_header) // otherwise the parsed bytes are already cleared
-        fifo_skip(&rx_fifo, payload_len - fifo_get_size(&payload_fifo)); // pop parsed bytes from original fifo
-      end_atomic();
-    }
-    else 
-    {
-        DPRINT("!!!PAYLOAD DATA INCORRECT");
-    }
-      
-    payload_len = 0;
-    parsed_header = false;
-    if(fifo_get_size(&rx_fifo) > SERIAL_FRAME_HEADER_SIZE)
-      sched_post_task(&process_rx_fifo);
+    DPRINT("skip");
+    skip_rx_bytes(1);
   }
+
+  if(fifo_get_size(&rx_fifo) > 0)
+    sched_post_task(&process_rx_fifo);
 }
 
 #ifdef FRAMEWORK_MODEM_INTERFACE_USE_DMA
@@ -627,10 +664,11 @@ static void uart_tx_cb()
  */
 static void uart_rx_callback(uint8_t data)
 {
-    error_t err;
     start_atomic();
-    err = fifo_put(&rx_fifo, &data, 1);
-    assert(err == SUCCESS);
+    // The fifo is full when a task takes long. Keep the frames it contains, the byte and its frame are lost.
+    if(fifo_put(&rx_fifo, &data, 1) != SUCCESS)
+      rx_interrupted_size = fifo_get_size(&rx_fifo);
+    rx_active = true;
     end_atomic();
 
 #ifndef FRAMEWORK_MODEM_INTERFACE_USE_INTERRUPT_LINES
@@ -667,11 +705,18 @@ void modem_interface_init(uint8_t idx, uint32_t baudrate, pin_id_t uart_state_pi
   sched_register_task(&flush_modem_interface_tx_fifo);
   sched_register_task(&execute_state_machine);
   sched_register_task(&process_rx_fifo);
+  sched_register_task(&rx_timeout);
   state = STATE_IDLE;
   uart_state_pin=uart_state_pin_id;
   target_uart_state_pin=target_uart_state_pin_id;
 
   uart = uart_init(idx, baudrate,0);
+  if(uart == NULL)
+  {
+    // Not an assert: the device would reboot for ever. It can still be reached over the other interfaces.
+    log_print_error_string("modem interface UART not available");
+    return;
+  }
   DPRINT("uart initialized");
   
   fifo_init(&rx_fifo, rx_buffer, sizeof(rx_buffer));
@@ -709,8 +754,22 @@ void modem_interface_init(uint8_t idx, uint32_t baudrate, pin_id_t uart_state_pi
 #endif
 }
 
+bool modem_interface_has_room(uint8_t count, uint16_t length)
+{
+  if(uart == NULL)
+    return true; // nothing is sent, so waiting does not help
+
+  start_atomic();
+  uint16_t size = fifo_get_size(&modem_interface_tx_fifo);
+  end_atomic();
+  return sizeof(modem_interface_tx_buffer) - size >= (size_t) (count * SERIAL_FRAME_HEADER_SIZE + length);
+}
+
 error_t modem_interface_transfer_bytes(uint8_t* bytes, uint8_t length, serial_message_type_t type) 
 {
+  if(uart == NULL)
+    return -FAIL;
+
   error_t result;
   uint8_t frame_header[SERIAL_FRAME_HEADER_SIZE];
   uint16_t crc=crc_calculate(bytes,length);
@@ -730,7 +789,11 @@ error_t modem_interface_transfer_bytes(uint8_t* bytes, uint8_t length, serial_me
   DPRINT("TX PAYLOAD:");
   DPRINT_DATA(bytes, length);
    
+  // Only tasks use the tx fifo, except with DMA: uart_tx_cb() then removes the sent bytes. Do not copy a whole frame with
+  // the interrupts off without DMA: it can take longer than one byte on the UART, and a received byte is then lost.
+#ifdef FRAMEWORK_MODEM_INTERFACE_USE_DMA
   start_atomic();
+#endif
   if((sizeof(modem_interface_tx_buffer) - fifo_get_size(&modem_interface_tx_fifo)) >= (size_t) (SERIAL_FRAME_HEADER_SIZE + length))
   {
     request_pending = true;
@@ -748,7 +811,9 @@ error_t modem_interface_transfer_bytes(uint8_t* bytes, uint8_t length, serial_me
   {
     result = -ENOMEM;
   }
+#ifdef FRAMEWORK_MODEM_INTERFACE_USE_DMA
   end_atomic();
+#endif
   return result;
 }
 

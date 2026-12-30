@@ -61,6 +61,12 @@ void modem_interface_init(uint8_t idx, uint32_t baudrate, pin_id_t uart_state_pi
  *  @return Void.
  */
 error_t modem_interface_transfer_bytes(uint8_t* bytes, uint8_t length, serial_message_type_t type);
+/** @brief Checks if modem_interface_transfer_bytes() has room for these messages now
+ *  @param count Number of messages
+ *  @param length Length of the bytes of all these messages together
+ *  @return false when it has room later, once the data in the UART fifo is sent
+ */
+bool modem_interface_has_room(uint8_t count, uint16_t length);
 /** @brief Transmits a string by adding a header and putting it in the UART fifo
  *  @param string Bytes that need to be transmitted
  *  @return error_t 	SUCCESS if the data is put into the Tx buffer.

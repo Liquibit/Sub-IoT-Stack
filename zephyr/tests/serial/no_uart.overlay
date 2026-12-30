@@ -1,0 +1,9 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* The UART is not initialized at boot, as when its initialization fails */
+&uart_modem {
+	zephyr,deferred-init;
+};

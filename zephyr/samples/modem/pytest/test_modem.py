@@ -26,8 +26,8 @@ UID_FILE_ID = 0x00
 UID_SIZE = 8
 ACCESS_PROFILE_FILE_ID = 0x20
 
-# The buffer for sent frames holds 255 bytes, of which 7 for the header
-MAX_SENT_PAYLOAD = 248
+# The length field of a frame is one byte
+MAX_PAYLOAD = 255
 
 # EOP flag of the request and response tag actions: a tag response at the end of the command
 ALP_CTRL_EOP = 0x80
@@ -92,9 +92,7 @@ def test_modem_reads_uid(build_dirs, start_node, tmp_path: Path):
     assert not tags[0].ctrl & ALP_CTRL_ERR, 'Request failed'
 
 
-@pytest.mark.parametrize('length', [MAX_SENT_PAYLOAD, MAX_SENT_PAYLOAD + 1, 255])
-def test_modem_long_response(build_dirs, start_node, tmp_path: Path, length: int):
-    """A response which does not fit is not sent at all: the next frame is still received."""
+def start_modem(build_dirs, start_node, tmp_path: Path):
     modem = start_node(
         'modem',
         build_dirs[MODEM],
@@ -102,23 +100,57 @@ def test_modem_long_response(build_dirs, start_node, tmp_path: Path, length: int
         open_uart=True,
     )
     assert modem.wait_for_frame(lambda f: f.type == FRAME_TYPE_REBOOTED, timeout=10)
+    return modem
 
-    # The response has a tag of 2 bytes, and 4 bytes before the data of each of the 4 files
+
+def read_request(tag: int, length: int) -> bytes:
+    """Tagged request to read the start of 4 files, whose response has the given length."""
+    # The response has a tag of 2 bytes, and 4 bytes before the data of each file
     data_size = length - 2 - 4 * 4
-    request = bytes([ALP_OP_REQUEST_TAG | ALP_CTRL_EOP, 1])
+    request = bytes([ALP_OP_REQUEST_TAG | ALP_CTRL_EOP, tag])
     for i in range(4):
         size = (data_size + i) // 4
         request += bytes([ALP_OP_READ_FILE_DATA, ACCESS_PROFILE_FILE_ID + i, 0, size])
-    modem.send(encode_frame(1, FRAME_TYPE_ALP_DATA, request))
+    return request
 
-    response = modem.wait_for_frame(lambda f: f.type == FRAME_TYPE_ALP_DATA, timeout=2)
-    if length <= MAX_SENT_PAYLOAD:
-        assert response is not None, 'No response'
-        assert len(response.payload) == length
-    else:
-        assert response is None, 'Response longer than the buffer'
 
-    modem.send(encode_frame(2, FRAME_TYPE_PING_REQUEST, bytes([0x01])))
-    assert modem.wait_for_frame(lambda f: f.type == FRAME_TYPE_PING_RESPONSE, timeout=5), (
-        'No ping response'
+def response_to(tag: int):
+    def match(frame):
+        return frame.type == FRAME_TYPE_ALP_DATA and any(
+            a.op == ALP_OP_RESPONSE_TAG and a.tag_id == tag for a in parse_alp(frame.payload)
+        )
+
+    return match
+
+
+@pytest.mark.parametrize('length', [248, 249, MAX_PAYLOAD])
+def test_modem_long_response(build_dirs, start_node, tmp_path: Path, length: int):
+    modem = start_modem(build_dirs, start_node, tmp_path)
+
+    modem.send(encode_frame(1, FRAME_TYPE_ALP_DATA, read_request(1, length)))
+    response = modem.wait_for_frame(response_to(1), timeout=5)
+    assert response is not None, 'No response'
+    assert len(response.payload) == length
+
+
+def test_modem_queued_requests(build_dirs, start_node, tmp_path: Path):
+    """A host does not have to wait for a response before its next request."""
+    modem = start_modem(build_dirs, start_node, tmp_path)
+
+    tags = range(1, 9)
+    modem.send(
+        b''.join(encode_frame(tag, FRAME_TYPE_ALP_DATA, read_request(tag, 200)) for tag in tags)
     )
+    for tag in tags:
+        response = modem.wait_for_frame(response_to(tag), timeout=5)
+        assert response is not None, f'No response to request {tag}'
+        assert len(response.payload) == 200
+
+
+def test_modem_truncated_request(build_dirs, start_node, tmp_path: Path):
+    """A request which stops halfway does not hold the next one for ever."""
+    modem = start_modem(build_dirs, start_node, tmp_path)
+
+    modem.send(encode_frame(1, FRAME_TYPE_ALP_DATA, bytes(MAX_PAYLOAD))[:20])
+    modem.send(encode_frame(2, FRAME_TYPE_ALP_DATA, read_request(2, 50)))
+    assert modem.wait_for_frame(response_to(2), timeout=5), 'No response'

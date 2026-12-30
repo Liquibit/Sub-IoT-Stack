@@ -61,9 +61,9 @@ static void uart_isr(const struct device *dev, void *user_data)
 	uart_irq_update(dev);
 
 	/*
-	 * Report an overrun before the bytes that follow it, for the parser to start again with
-	 * them. Reading a byte can also clear it. On some UARTs, clearing an error drops the byte
-	 * it came with: the CRC of the frame then fails.
+	 * Report an overrun before the bytes that follow it: the parser does not wait for the rest
+	 * of the frame it interrupted. Reading a byte can also clear it. On some UARTs, clearing an
+	 * error drops the byte it came with: the CRC of the frame then fails.
 	 */
 	errors = uart_err_check(dev);
 	if ((errors > 0) && (uart->error_handler != NULL)) {
@@ -110,13 +110,23 @@ uart_handle_t *uart_init(uint8_t port_idx, uint32_t baudrate, uint8_t pins)
 
 	/* Apply the requested baud rate when the driver supports run-time configuration */
 	if ((uart_config_get(modem_uart.dev, &config) == 0) && (config.baudrate != baudrate)) {
+		uint32_t current = config.baudrate;
+		int err;
+
 		config.baudrate = baudrate;
-		(void)uart_configure(modem_uart.dev, &config);
+		err = uart_configure(modem_uart.dev, &config);
+		if (err != 0) {
+			/* Not fatal: a USB serial port, for example, has no use for it */
+			LOG_WRN("Modem interface UART stays at %u baud (%d)", current, err);
+		}
 	}
 
 	uart_irq_rx_disable(modem_uart.dev);
 	uart_irq_tx_disable(modem_uart.dev);
-	(void)uart_irq_callback_user_data_set(modem_uart.dev, uart_isr, &modem_uart);
+	if (uart_irq_callback_user_data_set(modem_uart.dev, uart_isr, &modem_uart) != 0) {
+		LOG_ERR("Modem interface UART cannot receive with interrupts");
+		return NULL;
+	}
 
 	return &modem_uart;
 }
