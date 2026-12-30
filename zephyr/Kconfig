@@ -74,9 +74,16 @@ config SUB_IOT_APP_NAME
 
 config SUB_IOT_ASSERT_REBOOT
 	bool "Reboot on assertion failure"
+	default y if !ZTEST
 	help
-	  Reboot the system when an assertion of the stack fails, instead of
-	  halting it with a kernel panic.
+	  Reboot the system when an assertion of the stack fails, or when its
+	  radio or its file system storage fails, after logging the reason. A
+	  radio that stays broken does so once per hour at most. When
+	  disabled, these errors are a kernel panic, which halts the system
+	  unless CONFIG_RESET_ON_FATAL_ERROR is enabled or a watchdog runs:
+	  only useful to debug. The other fatal errors, such as a CPU fault,
+	  are always a kernel matter: enable CONFIG_RESET_ON_FATAL_ERROR in
+	  devices that must recover from them.
 
 config SUB_IOT_CLEAR_RESET_CAUSE
 	bool "Clear the reset cause at start-up"
@@ -91,20 +98,24 @@ config SUB_IOT_WATCHDOG
 	bool "Watchdog support"
 	depends on WATCHDOG
 	depends on $(dt_alias_enabled,watchdog0)
+	default y
 	help
-	  Feed the hardware watchdog with alias watchdog0 from the stack work
-	  queue, so the watchdog resets the system when a stack task blocks
-	  the work queue.
+	  Start the hardware watchdog with alias watchdog0 at boot. It is fed
+	  as long as both the stack work queue and the system work queue, on
+	  which the LoRa driver handles the radio, run: it resets the system
+	  when a task blocks one of them.
 
 if SUB_IOT_WATCHDOG
 
 config SUB_IOT_WATCHDOG_TIMEOUT
 	int "Watchdog timeout in seconds"
 	default 20
+	range 2 26 if IWDG_STM32
 	range 2 255
 	help
-	  Watchdog window. The work queue feeds the watchdog twice per
-	  timeout period.
+	  Watchdog window. The watchdog is fed twice per timeout period. The
+	  independent watchdog of an STM32 lasts 26 s at most, with the
+	  fastest low speed oscillator.
 
 endif # SUB_IOT_WATCHDOG
 

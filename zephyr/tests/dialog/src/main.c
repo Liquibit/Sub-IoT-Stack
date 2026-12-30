@@ -1152,6 +1152,18 @@ static bool is_unicast(const struct air_frame *request)
 	return ((request->data[2] >> 6) == ID_TYPE_UID);
 }
 
+/* The radio fails to start the continuous reception: the device goes on once it works again */
+ZTEST(sub_iot_dialog, test_reception_not_started)
+{
+	set_access_class(SCAN_ACCESS_CLASS);
+	k_msleep(10);
+	rx_failures = 3;
+	set_access_class(ACCESS_CLASS);
+	k_sleep(K_SECONDS(5));
+	zassert_equal(rx_failures, 0, "Reception not tried again");
+	check_alive();
+}
+
 /* A request the radio does not send fails, and later ones are sent */
 ZTEST(sub_iot_dialog, test_transmission_not_started)
 {

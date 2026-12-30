@@ -32,9 +32,19 @@ void sub_iot_work_q_start(void);
 bool sub_iot_sched_busy(void);
 
 /**
+ * @brief Restart the device after an error the stack cannot recover from.
+ *
+ * Log the reason first: the log is flushed before the restart. Without
+ * CONFIG_SUB_IOT_ASSERT_REBOOT, this is a kernel panic instead, and only returns when that does,
+ * as in a test.
+ */
+void sub_iot_restart(void);
+
+/**
  * @brief Initialize the block devices of the file system.
  *
- * Writes the default file system to the EEPROM when needed.
+ * Writes the default file system to the EEPROM or the flash when needed. The watchdog runs already:
+ * feed it with hw_watchdog_feed() while this takes long.
  *
  * @return 0 on success, negative errno code on failure.
  */

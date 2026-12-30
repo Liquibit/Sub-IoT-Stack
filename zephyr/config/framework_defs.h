@@ -23,11 +23,10 @@
 #define FRAMEWORK_FS_PERMANENT_STORAGE_SIZE  CONFIG_SUB_IOT_FS_PERMANENT_STORAGE_SIZE
 #define FRAMEWORK_FS_VOLATILE_STORAGE_SIZE   CONFIG_SUB_IOT_FS_VOLATILE_STORAGE_SIZE
 
-#ifdef CONFIG_SUB_IOT_ASSERT_REBOOT
-#define FRAMEWORK_DEBUG_ASSERT_REBOOT
-#endif
-
-/* Failed assertions of the stack are reported to the kernel, see sub_iot.c */
+/*
+ * Failed assertions of the stack are logged before the device restarts, see sub_iot.c. With
+ * FRAMEWORK_DEBUG_ASSERT_REBOOT, it would restart without a trace.
+ */
 #define FRAMEWORK_DEBUG_ASSERT_HANDLER sub_iot_assert_failed
 
 #ifdef CONFIG_SUB_IOT_LOG

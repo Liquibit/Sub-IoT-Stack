@@ -129,12 +129,31 @@ static const uint16_t sync_words[2][4] = {
 #define CW_CHUNK_S 1U
 
 /*
- * Longest wait for a transmission the stack gave up on: a GFSK one ends with the bytes the driver
- * has, a LoRa packet goes on until its end
+ * The LoRa driver ends every transmission, also one that the radio does not finish. One that takes
+ * longer than twice its time on air and this margin is lost. That leaves the driver the time to
+ * give up on it first, which takes some seconds when the radio stays busy. A GFSK transmission has
+ * no known length: it is lost when it asks for no more bytes within that time for the bytes the
+ * driver holds. Once stopped, it ends with those bytes.
  */
-#define TX_WAIT_MS 1000U
+#define TX_WAIT_MS  3000U
+#define TX_HELD_MAX 256U
 /* That can be longer than the watchdog allows, which is fed at least this often meanwhile */
 #define TX_WAIT_SLICE_MS 500U
+
+/*
+ * Receptions or transmissions in a row that the radio fails before the device restarts. A failed
+ * reception is tried again at once, and then once per period, so a short failure of the radio, or
+ * of its supply, does not restart the device. After that many failures, the slow period applies.
+ * For a radio that has not worked since the last restart, the device restarts once per hour at
+ * most: another restart may still help, and a host gets its answers in between.
+ */
+#define RADIO_ERRORS_MAX        10U
+#define RADIO_RETRY_PERIOD      K_SECONDS(1)
+#define RADIO_RETRY_SLOW        K_SECONDS(10)
+#define RADIO_RESTART_PERIOD_MS (3600 * MSEC_PER_SEC)
+
+/* Time between two checks that the radio still receives, while the stack leaves it receiving */
+#define RX_CHECK_PERIOD K_SECONDS(10)
 
 enum phy_state {
 	STATE_IDLE,
@@ -171,6 +190,19 @@ static const struct device *const radio = DEVICE_DT_GET(RADIO_NODE);
 static enum phy_state state = STATE_IDLE;
 static bool radio_ready;
 static bool rx_active;
+/* The stack asked for a reception, which did not start: see rx_fail() */
+static bool rx_missing;
+/* When to initialize a radio again that is not ready, see radio_init() */
+static k_timepoint_t radio_init_time;
+/* Whether receptions and transmissions work, see radio_failed() */
+static struct radio_health {
+	/* Failures in a row */
+	uint8_t errors;
+	/* One succeeded since the device started */
+	bool worked;
+} rx_health, tx_health;
+/* Uptime from which the device also restarts for a radio that has not worked */
+static int64_t radio_restart_time = RADIO_RESTART_PERIOD_MS;
 /* The radio stays in standby between operations, see radio_keep_awake() */
 static bool radio_awake;
 /* The stack asked for sleep, which comes once it is idle, see phy_switch_to_sleep_mode() */
@@ -223,6 +255,9 @@ static struct rx_frame rx_last;
 static void rx_work_handler(struct k_work *work);
 static K_WORK_DEFINE(rx_work, rx_work_handler);
 
+static void rx_check_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(rx_check_work, rx_check_handler);
+
 static void bg_scan_timeout_handler(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(bg_scan_timeout_work, bg_scan_timeout_handler);
 
@@ -264,6 +299,9 @@ static struct k_poll_event tx_event;
 static struct k_work_poll tx_done_work;
 static bool tx_in_flight;
 static uint32_t tx_wait_ms = TX_WAIT_MS;
+/* When it is lost, unless it asked for bytes since: bytes on air at the start of the wait */
+static k_timepoint_t tx_deadline;
+static uint32_t tx_seen;
 static hw_radio_packet_t *tx_packet;
 static bool cont_tx_stopping;
 
@@ -801,6 +839,72 @@ static int8_t radio_tx_power(bool tx, eirp_t eirp)
 	return CLAMP(eirp - gain_offset, EIRP_MIN, EIRP_MAX);
 }
 
+/*
+ * The radio does not support a configuration or the length of a frame: neither another attempt nor
+ * a restart helps, as the factory settings the configuration comes from can be in an EEPROM
+ */
+static bool radio_refused(int err)
+{
+	return (err == -EINVAL) || (err == -ENOTSUP);
+}
+
+/*
+ * Count a reception or a transmission that failed. The driver resets a radio that fails before it
+ * uses it again. When that does not help either, the device restarts. When the radio does not work
+ * after that, the device goes on without it, and tries it again from time to time. Only much later
+ * it restarts again, see RADIO_RESTART_PERIOD_MS.
+ */
+static void radio_failed(struct radio_health *health, int err)
+{
+	if (radio_refused(err)) {
+		return;
+	}
+
+	/* The radio may have lost its settings */
+	radio_configured = false;
+
+	if (health->errors < RADIO_ERRORS_MAX) {
+		health->errors++;
+	}
+
+	if ((health->errors == RADIO_ERRORS_MAX) &&
+	    (health->worked || (k_uptime_get() >= radio_restart_time))) {
+		LOG_ERR("Radio keeps failing");
+		health->worked = false;
+		radio_restart_time = k_uptime_get() + RADIO_RESTART_PERIOD_MS;
+		sub_iot_restart();
+	}
+}
+
+static void radio_succeeded(struct radio_health *health)
+{
+	health->errors = 0U;
+	health->worked = true;
+}
+
+/*
+ * Whether the radio can be used. Its initialization can fail at boot, while the supply rises or on
+ * a glitch of the bus: it is then initialized again when the stack needs it.
+ */
+static bool radio_init(void)
+{
+	if (radio_ready) {
+		return true;
+	}
+
+	if (!device_is_ready(radio) && sys_timepoint_expired(radio_init_time)) {
+		LOG_WRN("Radio %s not ready, initializing it again", radio->name);
+		radio_init_time = sys_timepoint_calc(RADIO_RETRY_SLOW);
+		if (device_init(radio) < 0) {
+			radio_failed(&rx_health, -ENODEV);
+		}
+	}
+
+	radio_ready = device_is_ready(radio);
+
+	return radio_ready;
+}
+
 /* Set the radio up for the LoRa channel class, as Sub-IoT does */
 static int radio_configure_lora(const channel_id_t *channel, bool tx, eirp_t eirp,
 				uint16_t preamble_len)
@@ -914,6 +1018,16 @@ static uint32_t rx_session_get(void)
 }
 
 /*
+ * The end of a transmission does not come. The radio stays busy with it, as the LoRa API cannot
+ * abort a transmission: only a restart helps.
+ */
+static void tx_lost(void)
+{
+	LOG_ERR("Transmission does not end");
+	sub_iot_restart();
+}
+
+/*
  * Wait for the end of a transmission the stack is no longer interested in,
  * without reporting it: the data link layer removes its callback this way.
  */
@@ -937,7 +1051,7 @@ static void radio_wait_tx(void)
 
 	while (k_poll(&event, 1, K_MSEC(TX_WAIT_SLICE_MS)) != 0) {
 		if (sys_timepoint_expired(end)) {
-			LOG_ERR("Transmission does not end");
+			tx_lost();
 			break;
 		}
 
@@ -951,6 +1065,7 @@ static void radio_wait_tx(void)
 static void radio_stop(void)
 {
 	atomic_inc(&rx_session);
+	rx_missing = false;
 
 	if (rx_active) {
 		(void)lora_recv_async(radio, NULL, NULL);
@@ -971,7 +1086,7 @@ static void radio_stop(void)
 static void radio_keep_awake(bool enable)
 {
 	sleep_pending = false;
-	if (radio_awake != enable) {
+	if (radio_ready && (radio_awake != enable)) {
 		radio_awake = enable;
 		(void)lora_keep_awake(radio, enable);
 
@@ -1069,7 +1184,8 @@ static int radio_start_rx(bool bg_scan)
 	err = lora_recv_async(radio, radio_rx_cb, UINT_TO_POINTER(session));
 	if (err < 0) {
 		LOG_ERR("Reception not started (%d)", err);
-		return err;
+		/* Not refused, see radio_refused(): the driver took the configuration */
+		return -EIO;
 	}
 
 	rx_active = true;
@@ -1089,16 +1205,21 @@ static int16_t radio_read_rssi(void)
 	err = lora_rssi(radio, &rssi);
 	if (err < 0) {
 		LOG_ERR("RSSI not read (%d)", err);
+		radio_failed(&rx_health, err);
 		return HW_RSSI_INVALID;
 	}
+
+	radio_succeeded(&rx_health);
 
 	return rssi_correct(rssi);
 }
 
-/* Have tx_done_handler() run once tx_signal is raised */
+/* Have tx_done_handler() run once tx_signal is raised, or when the transmission is lost */
 static void radio_watch_tx(void)
 {
 	tx_in_flight = true;
+	tx_seen = tx_stream.on_air;
+	tx_deadline = sys_timepoint_calc(K_MSEC(tx_wait_ms));
 	tx_event = (struct k_poll_event)K_POLL_EVENT_INITIALIZER(
 		K_POLL_TYPE_SIGNAL, K_POLL_MODE_NOTIFY_ONLY, &tx_signal);
 
@@ -1106,7 +1227,8 @@ static void radio_watch_tx(void)
 	 * Fails when the completion work of an earlier transmission is queued
 	 * already: that run then waits for this transmission.
 	 */
-	(void)k_work_poll_submit_to_queue(&sub_iot_work_q, &tx_done_work, &tx_event, 1, K_FOREVER);
+	(void)k_work_poll_submit_to_queue(&sub_iot_work_q, &tx_done_work, &tx_event, 1,
+					  sys_timepoint_timeout(tx_deadline));
 }
 
 /* Send the bytes of tx_stream, after tx_stream_start() */
@@ -1130,45 +1252,30 @@ static int radio_send(void)
 	err = lora_send_async(radio, frame_buf, len, &tx_signal);
 	if (err < 0) {
 		LOG_ERR("Transmission not started (%d)", err);
-		return err;
+		/* The driver took the configuration, only the length can be refused */
+		return (err == -ENOTSUP) ? err : -EIO;
 	}
 
-	tx_wait_ms = TX_WAIT_MS + (radio_is_lora ? lora_airtime(radio, len) : 0U);
+	tx_wait_ms = TX_WAIT_MS + (2U * lora_airtime(radio, radio_is_lora ? len : TX_HELD_MAX));
 	radio_watch_tx();
 
 	return 0;
 }
 
 /*
- * End a transmission that is not possible, before anything is on air. The data
- * link layer asserts that a transmission starts, and only expects its end. So
- * it ends as one that fails later does, from the work queue: see
- * tx_done_handler().
+ * End a transmission that did not start, for example because the radio failed, or
+ * because the frame is too long: some radios, and LoRa on all of them, cannot
+ * send more than 255 bytes in one packet, and refuse it with -ENOTSUP. The data
+ * link layer asserts that a transmission starts, and only expects its end. So it
+ * ends as one that fails later does, from the work queue: see tx_done_handler().
  */
-static void radio_refuse_tx(void)
+static void radio_refuse_tx(int err)
 {
-	(void)k_poll_signal_raise(&tx_signal, -ENOTSUP);
+	(void)k_poll_signal_raise(&tx_signal, err);
 	radio_watch_tx();
 }
 
-/*
- * Send a frame of the data link layer, with the flood before it if any. Some
- * radios, and LoRa on all of them, cannot send more than 255 bytes in one
- * packet: a longer transmission is refused with -ENOTSUP.
- */
-static int radio_send_frame(void)
-{
-	int err;
-
-	err = radio_send();
-	if (err == -ENOTSUP) {
-		radio_refuse_tx();
-		return 0;
-	}
-
-	return err;
-}
-
+/* This write never reaches an EEPROM or flash, see dll_stats_find() in storage.c */
 static void status_write(void)
 {
 	uint16_t bg_trigger_ratio;
@@ -1278,6 +1385,11 @@ static void fact_settings_file_change_callback(uint8_t file_id)
 
 	/* Apply them at the next configuration */
 	radio_configured = false;
+
+	/* The radio may accept these, for the reception it refused with the previous ones */
+	if (rx_missing) {
+		(void)k_work_reschedule_for_queue(&sub_iot_work_q, &rx_check_work, K_NO_WAIT);
+	}
 }
 
 bool phy_radio_channel_ids_equal(const channel_id_t *a, const channel_id_t *b)
@@ -1400,19 +1512,19 @@ void hw_radio_set_tx_power(int8_t eirp)
 error_t phy_init(void)
 {
 	state = STATE_IDLE;
+	radio_ready = false;
 	radio_configured = false;
 	k_poll_signal_init(&tx_signal);
 	k_work_poll_init(&tx_done_work, tx_done_handler);
 
-	radio_ready = device_is_ready(radio);
-	if (!radio_ready) {
-		LOG_ERR("Radio %s not ready", radio->name);
-		return FAIL;
-	}
-
 	fact_settings_file_change_callback(D7A_FILE_FACTORY_SETTINGS_FILE_ID);
 	(void)d7ap_fs_register_file_modified_callback(D7A_FILE_FACTORY_SETTINGS_FILE_ID,
 						      fact_settings_file_change_callback);
+
+	if (!radio_init()) {
+		LOG_ERR("Radio %s not ready", radio->name);
+		return FAIL;
+	}
 
 	return SUCCESS;
 }
@@ -1425,12 +1537,43 @@ error_t phy_stop(void)
 	return SUCCESS;
 }
 
+/*
+ * A reception did not start. The data link layer does not expect it: it would wait for frames for
+ * ever when it scans all the time. So the radio is tried again until it receives, or until the
+ * stack stops the reception or starts another operation, see radio_stop(). A reception that the
+ * radio refuses waits for other factory settings instead.
+ */
+static void rx_fail(const channel_id_t *channel, syncword_class_t syncword_class, int err)
+{
+	k_timeout_t delay = K_NO_WAIT;
+
+	phy_switch_to_sleep_mode();
+	current_channel = *channel;
+	current_syncword_class = syncword_class;
+	rx_missing = true;
+
+	if (radio_refused(err)) {
+		return;
+	}
+
+	if (rx_health.errors == RADIO_ERRORS_MAX) {
+		delay = RADIO_RETRY_SLOW;
+	} else if ((rx_health.errors > 1U) || !radio_ready) {
+		delay = RADIO_RETRY_PERIOD;
+	}
+
+	(void)k_work_reschedule_for_queue(&sub_iot_work_q, &rx_check_work, delay);
+}
+
 error_t phy_start_rx(channel_id_t *channel, syncword_class_t syncword_class,
 		     phy_rx_packet_callback_t rx_cb)
 {
+	int err;
+
 	received_callback = rx_cb;
 
-	if (!radio_ready) {
+	if (!radio_init()) {
+		rx_fail(channel, syncword_class, -ENODEV);
 		return EOFF;
 	}
 
@@ -1439,33 +1582,61 @@ error_t phy_start_rx(channel_id_t *channel, syncword_class_t syncword_class,
 		return SUCCESS;
 	}
 
-	if (!channel_valid(channel)) {
-		return EINVAL;
-	}
-
 	radio_keep_awake(true);
 	radio_stop();
 
-	if (radio_configure(channel, syncword_class, false, 0,
-			    settings[channel->channel_header.ch_class].preamble_len, 0) < 0) {
-		phy_switch_to_sleep_mode();
-		return FAIL;
+	if (!channel_valid(channel)) {
+		rx_fail(channel, syncword_class, -EINVAL);
+		return EINVAL;
 	}
 
-	total_fg++;
+	err = radio_configure(channel, syncword_class, false, 0,
+			      settings[channel->channel_header.ch_class].preamble_len, 0);
+	if (err == 0) {
+		total_fg++;
+		err = radio_start_rx(false);
+	}
 
-	if (radio_start_rx(false) < 0) {
-		phy_switch_to_sleep_mode();
+	if (err < 0) {
+		radio_failed(&rx_health, err);
+		rx_fail(channel, syncword_class, err);
 		return FAIL;
 	}
 
 	state = STATE_RX;
+	(void)k_work_reschedule_for_queue(&sub_iot_work_q, &rx_check_work, RX_CHECK_PERIOD);
 	LOG_DBG("RX on %u Hz, sync word class %u", channel_frequency(channel), syncword_class);
 
 	/* While receiving: a response can come before the file is written */
 	status_write();
 
 	return SUCCESS;
+}
+
+/*
+ * Start the reception again that did not start, or that stopped without the driver telling. The
+ * RSSI can only be read while the radio receives. The work item is not cancelled with the
+ * reception: it does nothing then.
+ */
+static void rx_check_handler(struct k_work *work)
+{
+	channel_id_t channel = current_channel;
+
+	ARG_UNUSED(work);
+
+	if (state == STATE_RX) {
+		if (radio_read_rssi() != HW_RSSI_INVALID) {
+			(void)k_work_reschedule_for_queue(&sub_iot_work_q, &rx_check_work,
+							  RX_CHECK_PERIOD);
+			return;
+		}
+
+		LOG_WRN("Reception stopped, starting it again");
+	} else if (!rx_missing) {
+		return;
+	}
+
+	(void)phy_start_rx(&channel, current_syncword_class, received_callback);
 }
 
 error_t phy_stop_rx(void)
@@ -1479,11 +1650,12 @@ error_t phy_start_energy_scan(channel_id_t *channel, rssi_valid_callback_t rssi_
 			      int16_t scan_duration)
 {
 	int16_t rssi = HW_RSSI_INVALID;
+	int err;
 
 	ARG_UNUSED(scan_duration);
 
 	/* The DLL waits for the callback: an invalid RSSI fails its CCA, which it then retries */
-	if (!radio_ready || !channel_valid(channel)) {
+	if (!radio_init() || !channel_valid(channel)) {
 		rssi_cb(HW_RSSI_INVALID);
 		return radio_ready ? EINVAL : EOFF;
 	}
@@ -1492,11 +1664,17 @@ error_t phy_start_energy_scan(channel_id_t *channel, rssi_valid_callback_t rssi_
 	radio_stop();
 	state = STATE_IDLE;
 
-	if ((radio_configure(channel, current_syncword_class, false, 0,
-			     settings[channel->channel_header.ch_class].preamble_len, 0) == 0) &&
-	    (radio_start_rx(false) == 0)) {
+	err = radio_configure(channel, current_syncword_class, false, 0,
+			      settings[channel->channel_header.ch_class].preamble_len, 0);
+	if (err == 0) {
+		err = radio_start_rx(false);
+	}
+
+	if (err == 0) {
 		rssi = radio_read_rssi();
 		radio_stop();
+	} else {
+		radio_failed(&rx_health, err);
 	}
 
 	LOG_DBG("Energy scan: %d dBm", rssi);
@@ -1510,10 +1688,11 @@ error_t phy_start_background_scan(phy_rx_config_t *config, phy_rx_packet_callbac
 	const channel_id_t *channel = &config->channel_id;
 	uint8_t frame_len = (uint8_t)bg_frame_coded_len(channel);
 	int16_t rssi;
+	int err;
 
 	received_callback = rx_cb;
 
-	if (!radio_ready) {
+	if (!radio_init()) {
 		return EOFF;
 	}
 
@@ -1528,11 +1707,16 @@ error_t phy_start_background_scan(phy_rx_config_t *config, phy_rx_packet_callbac
 
 	radio_stop();
 
-	if ((radio_configure(channel, PHY_SYNCWORD_CLASS0, false, 0,
-			     settings[channel->channel_header.ch_class].preamble_len,
-			     frame_len) < 0) ||
-	    (radio_start_rx(true) < 0)) {
+	err = radio_configure(channel, PHY_SYNCWORD_CLASS0, false, 0,
+			      settings[channel->channel_header.ch_class].preamble_len, frame_len);
+	if (err == 0) {
+		err = radio_start_rx(true);
+	}
+
+	if (err < 0) {
+		/* The upper layer scans again at the next Tsched */
 		phy_switch_to_sleep_mode();
+		radio_failed(&rx_health, err);
 		return FAIL;
 	}
 
@@ -1541,6 +1725,11 @@ error_t phy_start_background_scan(phy_rx_config_t *config, phy_rx_packet_callbac
 
 	/* Stop right away when there is no signal on the channel */
 	rssi = radio_read_rssi();
+	if (rssi == HW_RSSI_INVALID) {
+		phy_switch_to_sleep_mode();
+		return FAIL;
+	}
+
 	if (rssi <= config->rssi_thr) {
 		LOG_DBG("RSSI %d dBm below %d dBm, scan stopped", rssi, config->rssi_thr);
 		phy_switch_to_sleep_mode();
@@ -1585,6 +1774,8 @@ static void rx_work_handler(struct k_work *work)
 		atomic_clear(&rx_pending);
 		return;
 	}
+
+	radio_succeeded(&rx_health);
 
 	packet = packet_queue_alloc_packet();
 	if (packet == NULL) {
@@ -1641,9 +1832,11 @@ static void tx_end(void)
 error_t phy_send_packet(hw_radio_packet_t *packet, phy_tx_config_t *config,
 			phy_tx_packet_callback_t tx_callback)
 {
+	int err = -EINVAL;
+
 	transmitted_callback = tx_callback;
 
-	if (!radio_ready) {
+	if (!radio_init()) {
 		return EOFF;
 	}
 
@@ -1653,33 +1846,28 @@ error_t phy_send_packet(hw_radio_packet_t *packet, phy_tx_config_t *config,
 
 	radio_keep_awake(true);
 	radio_stop();
-	state = STATE_IDLE;
+	tx_packet = packet;
+	state = STATE_TX;
+
+	if (channel_valid(&config->channel_id)) {
+		err = radio_configure(
+			&config->channel_id, config->syncword_class, true, config->eirp,
+			settings[config->channel_id.channel_header.ch_class].preamble_len, 0);
+	}
+
+	if (err == 0) {
+		sub_iot_phy_coder_init(&tx_stream.coder, packet->data, packet->length,
+				       is_fec(&config->channel_id));
+		tx_stream_start(TX_MODE_FRAME);
+		err = radio_send();
+	}
 
 	/* The upper layer cannot handle that a frame is not accepted: it gets lost instead */
-	if (!channel_valid(&config->channel_id)) {
-		tx_packet = packet;
-		state = STATE_TX;
-		radio_refuse_tx();
+	if (err < 0) {
+		radio_refuse_tx(err);
 		return SUCCESS;
 	}
 
-	if (radio_configure(&config->channel_id, config->syncword_class, true, config->eirp,
-			    settings[config->channel_id.channel_header.ch_class].preamble_len,
-			    0) < 0) {
-		phy_switch_to_sleep_mode();
-		return FAIL;
-	}
-
-	tx_packet = packet;
-	sub_iot_phy_coder_init(&tx_stream.coder, packet->data, packet->length,
-			       is_fec(&config->channel_id));
-	tx_stream_start(TX_MODE_FRAME);
-	if (radio_send_frame() < 0) {
-		phy_switch_to_sleep_mode();
-		return FAIL;
-	}
-
-	state = STATE_TX;
 	LOG_DBG("TX %u bytes on %u Hz", packet->length, channel_frequency(&config->channel_id));
 
 	return SUCCESS;
@@ -1696,10 +1884,12 @@ static int bg_adv_start(void)
 	const struct class_settings *cls = &settings[channel->channel_header.ch_class];
 	uint32_t padding = 0U;
 	int32_t eta;
+	int err;
 
-	if (radio_configure(channel, PHY_SYNCWORD_CLASS0, true, bg_adv.config.eirp,
-			    cls->preamble_len, 0) < 0) {
-		return -EIO;
+	err = radio_configure(channel, PHY_SYNCWORD_CLASS0, true, bg_adv.config.eirp,
+			      cls->preamble_len, 0);
+	if (err < 0) {
+		return err;
 	}
 
 	sub_iot_phy_coder_init(&tx_stream.coder, NULL, 0U, false);
@@ -1710,24 +1900,25 @@ static int bg_adv_start(void)
 	eta = bg_adv_eta(tx_stream.on_air + bg_frame_coded_len(channel));
 	if (eta >= 1) {
 		tx_stream_bg_frame((uint16_t)MIN(eta, UINT16_MAX));
-		return radio_send_frame();
+		return radio_send();
 	}
 
 	if ((int32_t)(bg_adv.fg_start - tx_stream.start) > 0) {
 		padding = ticks_to_bytes(bg_adv.fg_start - tx_stream.start, cls->bitrate);
 	}
 
-	if (radio_configure(channel, PHY_SYNCWORD_CLASS1, true, bg_adv.config.eirp,
-			    (uint16_t)MIN(cls->preamble_len + padding, LORA_GFSK_PREAMBLE_MAX),
-			    0) < 0) {
-		return -EIO;
+	err = radio_configure(channel, PHY_SYNCWORD_CLASS1, true, bg_adv.config.eirp,
+			      (uint16_t)MIN(cls->preamble_len + padding, LORA_GFSK_PREAMBLE_MAX),
+			      0);
+	if (err < 0) {
+		return err;
 	}
 
 	sub_iot_phy_coder_init(&tx_stream.coder, tx_packet->data, tx_packet->length,
 			       is_fec(channel));
 	tx_stream_start(TX_MODE_FRAME);
 
-	return radio_send_frame();
+	return radio_send();
 }
 
 error_t phy_send_packet_with_advertising(hw_radio_packet_t *packet, phy_tx_config_t *config,
@@ -1736,10 +1927,11 @@ error_t phy_send_packet_with_advertising(hw_radio_packet_t *packet, phy_tx_confi
 {
 	const channel_id_t *channel = &config->channel_id;
 	uint16_t bg_duration;
+	int err;
 
 	transmitted_callback = tx_callback;
 
-	if (!radio_ready) {
+	if (!radio_init()) {
 		return EOFF;
 	}
 
@@ -1750,11 +1942,11 @@ error_t phy_send_packet_with_advertising(hw_radio_packet_t *packet, phy_tx_confi
 	bg_adv.config = *config;
 	current_channel = *channel;
 	tx_packet = packet;
+	state = STATE_BG_ADV;
 
 	if (is_lora(channel)) {
 		LOG_WRN("Devices cannot be woken up with LoRa, frame not sent");
-		state = STATE_BG_ADV;
-		radio_refuse_tx();
+		radio_refuse_tx(-ENOTSUP);
 		return SUCCESS;
 	}
 
@@ -1768,10 +1960,10 @@ error_t phy_send_packet_with_advertising(hw_radio_packet_t *packet, phy_tx_confi
 						BACKGROUND_FRAME_LENGTH, false);
 	bg_adv.duration = eta + (2U * bg_duration) + BG_ADV_FG_SCAN_STARTUP_TIME + BG_ADV_TCALC;
 
-	state = STATE_BG_ADV;
-	if (bg_adv_start() < 0) {
-		phy_switch_to_sleep_mode();
-		return FAIL;
+	/* As in phy_send_packet(), a frame that is not sent gets lost */
+	err = bg_adv_start();
+	if (err < 0) {
+		radio_refuse_tx(err);
 	}
 
 	return SUCCESS;
@@ -1866,7 +2058,8 @@ void phy_continuous_tx(phy_tx_config_t const *tx_cfg, uint8_t time_period,
 
 	transmitted_callback = tx_cb;
 
-	if (!radio_ready || !channel_valid(channel)) {
+	if (!radio_init() || !channel_valid(channel)) {
+		cont_tx_fail();
 		return;
 	}
 
@@ -1918,15 +2111,22 @@ static void tx_done_handler(struct k_work *work)
 
 	k_poll_signal_check(&tx_signal, &signaled, &result);
 	if (signaled == 0U) {
-		/* Run for an earlier transmission: wait for this one */
-		(void)k_work_poll_submit_to_queue(&sub_iot_work_q, &tx_done_work, &tx_event, 1,
-						  K_FOREVER);
-		return;
+		/* Run for an earlier transmission, or this one goes on: wait for its end */
+		if (!sys_timepoint_expired(tx_deadline) || (tx_stream.on_air != tx_seen)) {
+			radio_watch_tx();
+			return;
+		}
+
+		tx_lost();
+		result = -ETIMEDOUT;
 	}
 
 	tx_in_flight = false;
 	if (result < 0) {
 		LOG_ERR("Transmission failed (%d)", result);
+		radio_failed(&tx_health, result);
+	} else {
+		radio_succeeded(&tx_health);
 	}
 
 	switch (state) {

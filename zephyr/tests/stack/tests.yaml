@@ -20,6 +20,15 @@ tests:
       - CONFIG_EEPROM=y
       # Start every run with an erased EEPROM, as on the first boot of a device
       - CONFIG_NATIVE_EXTRA_CMDLINE_ARGS="--device_id=305419896 --eeprom_in_ram"
+  sub_iot.stack.watchdog:
+    # A watchdog provided by the test
+    platform_exclude:
+      - b_l072z_lrwan1
+    extra_dtc_overlay_files:
+      - watchdog.overlay
+    extra_configs:
+      - CONFIG_WATCHDOG=y
+      - CONFIG_SUB_IOT_WATCHDOG_TIMEOUT=4
   sub_iot.stack.uart:
     platform_exclude:
       - b_l072z_lrwan1
@@ -45,6 +54,24 @@ tests:
       - CONFIG_EMUL=y
       - CONFIG_SPI_EMUL=y
       - CONFIG_GPIO_EMUL=y
+      # Time the radio finer than the 1 ms of the Sub-IoT timer
+      - CONFIG_SYS_CLOCK_TICKS_PER_SEC=10000
+  sub_iot.stack.phy.eeprom:
+    # The DLL status file is in an EEPROM
+    platform_exclude:
+      - b_l072z_lrwan1
+    extra_dtc_overlay_files:
+      - phy.overlay
+      - eeprom.overlay
+    extra_configs:
+      - CONFIG_GPIO=y
+      - CONFIG_LORA=y
+      - CONFIG_LORA_MODULE_BACKEND_NATIVE=y
+      - CONFIG_EMUL=y
+      - CONFIG_SPI_EMUL=y
+      - CONFIG_GPIO_EMUL=y
+      - CONFIG_EEPROM=y
+      - CONFIG_NATIVE_EXTRA_CMDLINE_ARGS="--device_id=305419896 --eeprom_in_ram"
       # Time the radio finer than the 1 ms of the Sub-IoT timer
       - CONFIG_SYS_CLOCK_TICKS_PER_SEC=10000
   sub_iot.stack.phy.sx1262:

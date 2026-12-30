@@ -12,7 +12,11 @@
 
 #include <string.h>
 
+#include <zephyr/device.h>
+#include <zephyr/drivers/eeprom.h>
 #include <zephyr/drivers/emul.h>
+#include <zephyr/drivers/gpio/gpio_emul.h>
+#include <zephyr/drivers/lora.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
@@ -22,9 +26,12 @@
 #include "d7ap_fs.h"
 #include "errors.h"
 #include "fec.h"
+#include "fs.h"
+#include "hwblockdevice.h"
 #include "hwradio.h"
 #include "packet_queue.h"
 #include "phy.h"
+#include "platform.h"
 #include "pn9.h"
 #include "scheduler.h"
 #include "timer.h"
@@ -201,6 +208,54 @@ static void energy_scan_awake_on_stack(void *arg)
 	energy_scan_on_stack(arg);
 }
 
+/* Failures of the radio driver, see the wrappers of its functions */
+static struct radio_fault {
+	/* Receptions and transmissions that do not start, with this error */
+	unsigned int rx_fails;
+	unsigned int tx_fails;
+	int err;
+	/* Attempts to initialize the radio that fail */
+	unsigned int init_fails;
+	/* Transmissions start, but the driver does not tell their end */
+	bool tx_end_lost;
+} radio_fault;
+
+/* Restarts of the device asked for. They return here, unlike on a device. */
+static unsigned int restarts;
+
+void __wrap_sub_iot_restart(void);
+
+void __wrap_sub_iot_restart(void)
+{
+	restarts++;
+}
+
+int __real_z_impl_device_init(const struct device *dev);
+int __wrap_z_impl_device_init(const struct device *dev);
+
+int __wrap_z_impl_device_init(const struct device *dev)
+{
+	if (radio_fault.init_fails > 0U) {
+		radio_fault.init_fails--;
+		return -EIO;
+	}
+
+	return __real_z_impl_device_init(dev);
+}
+
+int __real_lora_radio_recv_async(const struct device *dev, lora_recv_cb cb, void *user_data);
+int __wrap_lora_radio_recv_async(const struct device *dev, lora_recv_cb cb, void *user_data);
+
+int __wrap_lora_radio_recv_async(const struct device *dev, lora_recv_cb cb, void *user_data)
+{
+	if ((cb != NULL) && (radio_fault.rx_fails > 0U)) {
+		radio_fault.rx_fails--;
+		return radio_fault.err;
+	}
+
+	return __real_lora_radio_recv_async(dev, cb, user_data);
+}
+
 static void free_packet(packet_t *packet)
 {
 	if (packet != NULL) {
@@ -234,6 +289,8 @@ static void phy_before(void *fixture)
 	atomic_clear(&tx_count);
 	tx_done_packet = NULL;
 	channel_class = PHY_CLASS_LO_RATE;
+	radio_fault = (struct radio_fault){0};
+	restarts = 0U;
 }
 
 ZTEST(sub_iot_phy, test_tx_done)
@@ -508,6 +565,15 @@ int __wrap_lora_radio_send_async(const struct device *dev, uint8_t *data_buf, ui
 		return -ENOTSUP;
 	}
 
+	if (radio_fault.tx_fails > 0U) {
+		radio_fault.tx_fails--;
+		return radio_fault.err;
+	}
+
+	if (radio_fault.tx_end_lost) {
+		return 0;
+	}
+
 	return __real_lora_radio_send_async(dev, data_buf, data_len, async);
 }
 
@@ -712,38 +778,322 @@ ZTEST(sub_iot_phy, test_sleep_after_stack_idle)
 /* Receiver bandwidth of the low rate class in the factory settings file */
 #define LO_RATE_RX_BW_OFFSET 1U
 
-/* Start a reception with a bandwidth that no radio has */
-static void rx_error_on_stack(void *arg)
+static void cont_tx_pn9_on_stack(void *arg)
 {
-	uint8_t saved[sizeof(uint32_t)];
-	uint8_t rx_bw[sizeof(uint32_t)];
+	phy_tx_config_t config = tx_config(PHY_CODING_PN9);
+
+	phy_continuous_tx(&config, POINTER_TO_UINT(arg), tx_callback);
+}
+
+/* LoRa spreading factor in the factory settings file */
+#define LORA_SF_OFFSET 52U
+
+static void invalid_lora_cont_tx_on_stack(void *arg)
+{
+	uint8_t invalid = 0U;
+	uint8_t saved = 0U;
 	uint32_t length = sizeof(saved);
 
-	frame.call.err = SUCCESS;
-	if (d7ap_fs_read_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LO_RATE_RX_BW_OFFSET, saved,
-			      &length, ROOT_AUTH) != 0) {
-		return;
-	}
-
-	sys_put_be32(1000000U, rx_bw);
-	(void)d7ap_fs_write_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LO_RATE_RX_BW_OFFSET, rx_bw,
-				 sizeof(rx_bw), ROOT_AUTH);
-	start_rx_on_stack(arg);
-	(void)d7ap_fs_write_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LO_RATE_RX_BW_OFFSET, saved,
+	(void)d7ap_fs_read_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LORA_SF_OFFSET, &saved, &length,
+				ROOT_AUTH);
+	(void)d7ap_fs_write_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LORA_SF_OFFSET, &invalid,
+				 sizeof(invalid), ROOT_AUTH);
+	channel_class = PHY_CLASS_LORA;
+	cont_tx_pn9_on_stack(arg);
+	(void)d7ap_fs_write_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LORA_SF_OFFSET, &saved,
 				 sizeof(saved), ROOT_AUTH);
 }
 
-/* The radio does not stay awake for a reception that did not start */
-ZTEST(sub_iot_phy, test_sleep_after_rx_error)
+static void set_rx_bw_on_stack(void *arg)
 {
+	uint8_t rx_bw[sizeof(uint32_t)];
+
+	sys_put_be32(POINTER_TO_UINT(arg), rx_bw);
+	frame.call.err = d7ap_fs_write_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LO_RATE_RX_BW_OFFSET,
+					    rx_bw, sizeof(rx_bw), ROOT_AUTH);
+}
+
+static void get_rx_bw_on_stack(void *arg)
+{
+	uint8_t rx_bw[sizeof(uint32_t)] = {0};
+	uint32_t length = sizeof(rx_bw);
+
+	frame.call.err = d7ap_fs_read_file(D7A_FILE_FACTORY_SETTINGS_FILE_ID, LO_RATE_RX_BW_OFFSET,
+					   rx_bw, &length, ROOT_AUTH);
+	*(uint32_t *)arg = sys_get_be32(rx_bw);
+}
+
+/*
+ * A reception that the radio refuses, for a bandwidth that no radio has here, does not keep it
+ * awake, nor restart the device: that would not change the factory settings. It starts with the
+ * settings that are right.
+ */
+ZTEST(sub_iot_phy, test_rx_refused)
+{
+	uint32_t rx_bw;
+
 	frame.coding = PHY_CODING_PN9;
 	zassert_ok(run_on_stack(start_rx_on_stack, NULL));
 	zassert_equal(frame.call.err, SUCCESS);
 
-	zassert_ok(run_on_stack(rx_error_on_stack, NULL));
+	zassert_ok(run_on_stack(get_rx_bw_on_stack, &rx_bw));
+	zassert_ok(frame.call.err);
+	zassert_ok(run_on_stack(set_rx_bw_on_stack, UINT_TO_POINTER(1000000U)));
+	zassert_ok(frame.call.err);
+
+	zassert_ok(run_on_stack(start_rx_on_stack, NULL));
 	zassert_equal(frame.call.err, FAIL, "Reception started (%d)", frame.call.err);
-	stack_flush();
+	k_sleep(K_SECONDS(60));
 	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_SLEEP);
+	zassert_equal(restarts, 0U);
+
+	zassert_ok(run_on_stack(set_rx_bw_on_stack, UINT_TO_POINTER(rx_bw)));
+	stack_flush();
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_RX, "Reception not started");
+
+	zassert_ok(run_on_stack(set_idle_on_stack, NULL));
+}
+
+/* A device that scans all the time would stay deaf after a reception that does not start */
+ZTEST(sub_iot_phy, test_rx_retried)
+{
+	/* The driver can also lose its configuration, and then says that it has none */
+	static const int errors[] = {-EIO, -EINVAL};
+
+	frame.coding = PHY_CODING_PN9;
+	ARRAY_FOR_EACH(errors, i) {
+		radio_fault.rx_fails = 3U;
+		radio_fault.err = errors[i];
+		zassert_ok(run_on_stack(start_rx_on_stack, NULL));
+		zassert_equal(frame.call.err, FAIL, "Reception started (%d)", frame.call.err);
+		/* Long enough for a check of the reception, which ends the row of failures */
+		k_sleep(K_SECONDS(15));
+		zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_RX,
+			      "Reception not started again");
+		zassert_equal(radio_fault.rx_fails, 0U);
+		zassert_ok(run_on_stack(set_idle_on_stack, NULL));
+	}
+
+	/* The stack no longer wants the reception */
+	radio_fault.rx_fails = 1U;
+	zassert_ok(run_on_stack(start_rx_on_stack, NULL));
+	zassert_ok(run_on_stack(set_idle_on_stack, NULL));
+	k_sleep(K_SECONDS(30));
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_SLEEP, "Reception started");
+
+	zassert_equal(restarts, 0U);
+}
+
+/*
+ * The device restarts when its radio keeps failing, both to receive and to send, but not again and
+ * again when that does not help: the restart asked for returns here, with a radio that still fails
+ */
+ZTEST(sub_iot_phy, test_radio_keeps_failing)
+{
+	struct phy_call call = {0};
+
+	frame.coding = PHY_CODING_PN9;
+	radio_fault.rx_fails = UINT_MAX;
+	radio_fault.err = -EIO;
+	zassert_ok(run_on_stack(start_rx_on_stack, NULL));
+	k_sleep(K_SECONDS(5));
+	zassert_equal(restarts, 0U, "Restarted too early");
+	k_sleep(K_SECONDS(5));
+	zassert_equal(restarts, 1U, "%u restarts", restarts);
+	k_sleep(K_MINUTES(50));
+	zassert_equal(restarts, 1U, "%u restarts", restarts);
+	/* Much later, a restart gets another chance */
+	k_sleep(K_MINUTES(15));
+	zassert_equal(restarts, 2U, "%u restarts", restarts);
+
+	radio_fault.rx_fails = 0U;
+	k_sleep(K_SECONDS(11));
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_RX, "Still deaf");
+	zassert_ok(run_on_stack(set_idle_on_stack, NULL));
+	restarts = 0U;
+
+	radio_fault.tx_fails = UINT_MAX;
+	for (unsigned int i = 0U; i < 30U; i++) {
+		zassert_equal(restarts, (i < 10U) ? 0U : 1U, "%u restarts after %u frames",
+			      restarts, i);
+		zassert_ok(run_on_stack(send_on_stack, &call));
+		zassert_ok(k_sem_take(&tx_sem, K_SECONDS(1)));
+		free_packet(call.packet);
+	}
+
+	zassert_equal(restarts, 1U, "%u restarts", restarts);
+}
+
+/* A reception that ends by itself, which the driver does not tell, starts again */
+ZTEST(sub_iot_phy, test_rx_stopped)
+{
+	const struct device *const radio = DEVICE_DT_GET(RADIO_NODE);
+
+	frame.coding = PHY_CODING_PN9;
+	zassert_ok(run_on_stack(start_rx_on_stack, NULL));
+	zassert_equal(frame.call.err, SUCCESS);
+
+	/* Checks that the radio still receives do not disturb the reception */
+	k_sleep(K_SECONDS(60));
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_RX);
+
+	zassert_ok(lora_recv_async(radio, NULL, NULL));
+	zassert_not_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_RX);
+	k_sleep(K_SECONDS(11));
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_RX, "Still deaf");
+	zassert_equal(restarts, 0U);
+
+	zassert_ok(run_on_stack(set_idle_on_stack, NULL));
+}
+
+/* The DLL halts if a transmission does not start: it ends as a frame lost on air instead */
+ZTEST(sub_iot_phy, test_tx_not_started)
+{
+	/* The driver can also lose its configuration, and then says that it has none */
+	static const int errors[] = {-EIO, -EINVAL, -EBUSY};
+
+	frame.len = 10U;
+	frame.coding = PHY_CODING_PN9;
+	ARRAY_FOR_EACH(errors, i) {
+		/* A frame, then one with advertising before it */
+		for (frame.eta = 0U; frame.eta <= 100U; frame.eta += 100U) {
+			radio_fault.tx_fails = 1U;
+			radio_fault.err = errors[i];
+			zassert_ok(run_on_stack(send_frame_on_stack, NULL));
+			zassert_equal(frame.call.err, SUCCESS, "Not accepted (%d)", frame.call.err);
+			zassert_ok(k_sem_take(&tx_sem, K_SECONDS(1)), "End not reported");
+			zassert_equal_ptr(tx_done_packet, frame.call.packet);
+			free_packet(frame.call.packet);
+			zassert_equal(k_sem_take(&tx_sem, K_SECONDS(1)), -EAGAIN,
+				      "Reported more than once");
+
+			air_listen();
+			zassert_ok(run_on_stack(send_frame_on_stack, NULL));
+			zassert_ok(k_sem_take(&tx_sem, K_SECONDS(1)));
+			RADIO_EMUL(set_tx_callback)(radio_emul, NULL, NULL);
+			/* Short enough for any radio to send it as one packet */
+			zassert_equal(air.transmissions, 1U);
+			free_packet(frame.call.packet);
+		}
+	}
+
+	frame.eta = 0U;
+	zassert_equal(restarts, 0U);
+}
+
+/* The device restarts when the end of a transmission does not come, waited for or not */
+ZTEST(sub_iot_phy, test_tx_end_lost)
+{
+	struct phy_call call = {0};
+
+	radio_fault.tx_end_lost = true;
+	zassert_ok(run_on_stack(send_on_stack, &call));
+	zassert_equal(call.err, SUCCESS);
+	/* Not while the driver may still be waiting for a radio that stays busy */
+	k_sleep(K_SECONDS(2));
+	zassert_equal(restarts, 0U, "Restarted too early");
+	k_sleep(K_SECONDS(3));
+	zassert_equal(restarts, 1U, "%u restarts", restarts);
+	free_packet(call.packet);
+
+	zassert_ok(run_on_stack(send_and_stop_on_stack, &call));
+	zassert_equal(call.err, SUCCESS);
+	zassert_equal(restarts, 2U, "%u restarts", restarts);
+	free_packet(call.packet);
+
+	/* A transmission that goes on for long is not taken for one that is lost */
+	restarts = 0U;
+	radio_fault.tx_end_lost = false;
+	frame.len = 10U;
+	frame.coding = PHY_CODING_PN9;
+	zassert_ok(run_on_stack(cont_tx_pn9_on_stack, UINT_TO_POINTER(30)));
+	k_sleep(K_SECONDS(29));
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul),
+		      RADIO_TX_LEN_LIMITED ? RADIO_MODE_SLEEP : RADIO_MODE_TX);
+	zassert_ok(run_on_stack(set_idle_on_stack, NULL));
+	zassert_equal(restarts, 0U);
+}
+
+#if RADIO_IS_SX1262
+/*
+ * A radio that stays busy during a transmission: the driver takes its time to give up on it, and
+ * the device does not restart meanwhile
+ */
+ZTEST(sub_iot_phy, test_tx_busy_stuck)
+{
+	const struct gpio_dt_spec busy = GPIO_DT_SPEC_GET(RADIO_NODE, busy_gpios);
+	struct phy_call call = {0};
+
+	/* The shortest time on air, on which the time before a restart depends */
+	channel_class = PHY_CLASS_HI_RATE;
+	zassert_ok(run_on_stack(send_on_stack, &call));
+	zassert_equal(call.err, SUCCESS);
+	/* Its end does not come, and the driver cannot ask for it either */
+	RADIO_EMUL(reset)(radio_emul);
+	k_msleep(5);
+	zassert_ok(gpio_emul_input_set_dt(&busy, 1));
+	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(5)), "End not reported");
+	k_sleep(K_SECONDS(5));
+	zassert_equal(restarts, 0U, "%u restarts", restarts);
+	free_packet(call.packet);
+
+	zassert_ok(gpio_emul_input_set_dt(&busy, 0));
+	/* The emulator does not follow the reset line */
+	RADIO_EMUL(reset)(radio_emul);
+	zassert_ok(run_on_stack(send_on_stack, &call));
+	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(5)));
+	zassert_equal(restarts, 0U);
+	free_packet(call.packet);
+}
+#endif
+
+/* A test transmission on a channel that is not valid is reported to end */
+ZTEST(sub_iot_phy, test_cont_tx_refused)
+{
+	zassert_ok(run_on_stack(invalid_lora_cont_tx_on_stack, UINT_TO_POINTER(1)));
+	zassert_ok(k_sem_take(&tx_sem, K_NO_WAIT), "End not reported");
+	zassert_is_null(tx_done_packet);
+}
+
+/*
+ * A radio whose initialization failed at boot is initialized again until it works. Meanwhile, the
+ * device does not restart, and the stack can go on.
+ */
+ZTEST(sub_iot_phy, test_radio_not_ready)
+{
+	const struct device *const radio = DEVICE_DT_GET(RADIO_NODE);
+	struct phy_call call = {0};
+
+	zassert_ok(run_on_stack(set_idle_on_stack, NULL));
+	stack_flush();
+	/* As after power-up: the emulators do not follow the reset line, which wakes the chip up */
+	RADIO_EMUL(reset)(radio_emul);
+	radio->state->initialized = false;
+	radio->state->init_res = EIO;
+	zassert_false(device_is_ready(radio));
+
+	radio_fault.init_fails = 3U;
+	zassert_ok(run_on_stack(phy_init_on_stack, &call));
+	zassert_equal(call.err, FAIL, "PHY initialized (%d)", call.err);
+
+	frame.coding = PHY_CODING_PN9;
+	zassert_ok(run_on_stack(start_rx_on_stack, NULL));
+	zassert_equal(frame.call.err, EOFF, "Reception started (%d)", frame.call.err);
+	zassert_ok(run_on_stack(send_on_stack, &call));
+	zassert_equal(call.err, EOFF, "Transmission started (%d)", call.err);
+	free_packet(call.packet);
+
+	k_sleep(K_SECONDS(45));
+	zassert_equal(radio_fault.init_fails, 0U);
+	zassert_true(device_is_ready(radio));
+	zassert_equal(RADIO_EMUL(get_mode)(radio_emul), RADIO_MODE_RX, "Reception not started");
+	zassert_equal(restarts, 0U);
+
+	zassert_ok(run_on_stack(send_on_stack, &call));
+	zassert_equal(call.err, SUCCESS);
+	zassert_ok(k_sem_take(&tx_sem, K_SECONDS(1)), "Transmission not reported");
+	free_packet(call.packet);
+	zassert_ok(run_on_stack(set_idle_on_stack, NULL));
 }
 
 /* Scans between two updates of the DLL status file */
@@ -760,9 +1110,98 @@ static void status_written(uint8_t file_id)
 	status_write_mode = RADIO_EMUL(get_mode)(radio_emul);
 }
 
+static void start_rx_times(unsigned int times)
+{
+	for (unsigned int i = 0U; i < times; i++) {
+		zassert_ok(run_on_stack(start_rx_on_stack, NULL));
+		zassert_equal(frame.call.err, SUCCESS);
+	}
+}
+
+#ifdef CONFIG_SUB_IOT_FS_STORAGE_EEPROM
+/* The scan statistics are at the end of the DLL status file */
+#define DLL_STATS_OFFSET 8U
+
+static uint8_t dll_status[D7A_FILE_DLL_STATUS_SIZE];
+
+static void status_read_on_stack(void *arg)
+{
+	uint32_t length = sizeof(dll_status);
+
+	ARG_UNUSED(arg);
+
+	frame.call.err = d7ap_fs_read_file(D7A_FILE_DLL_STATUS_FILE_ID, 0U, dll_status, &length,
+					   ROOT_AUTH);
+}
+
+static void status_write_on_stack(void *arg)
+{
+	ARG_UNUSED(arg);
+
+	frame.call.err = d7ap_fs_write_file(D7A_FILE_DLL_STATUS_FILE_ID, 0U, dll_status,
+					    sizeof(dll_status), ROOT_AUTH);
+}
+
+/* The DLL status file as it is in the EEPROM */
+static void eeprom_status_read(uint8_t *data)
+{
+	off_t offset = CONFIG_SUB_IOT_FS_EEPROM_OFFSET + persistent_files_blockdevice->offset +
+		       fs_get_address(D7A_FILE_DLL_STATUS_FILE_ID) + sizeof(d7ap_fs_file_header_t);
+
+	zassert_ok(eeprom_read(DEVICE_DT_GET(DT_CHOSEN(zephyr_sub_iot_eeprom)), offset, data,
+			       D7A_FILE_DLL_STATUS_SIZE));
+}
+
 /*
- * A response can come right after the request: the radio receives before the DLL status file,
- * which takes milliseconds in an EEPROM, is written
+ * The scan statistics are not written to the EEPROM: that stops the CPU of an STM32L0, which then
+ * loses what the host or the radio sends. A read still gives the current ones, whatever part of the
+ * file it asks for, and a write of the file itself is stored.
+ */
+ZTEST(sub_iot_phy, test_status_not_in_eeprom)
+{
+	uint8_t written[D7A_FILE_DLL_STATUS_SIZE];
+	uint8_t stored[D7A_FILE_DLL_STATUS_SIZE];
+	uint8_t part[2];
+	uint32_t address = fs_get_address(D7A_FILE_DLL_STATUS_FILE_ID) +
+			   sizeof(d7ap_fs_file_header_t) + DLL_STATS_OFFSET;
+
+	for (size_t i = 0U; i < sizeof(written); i++) {
+		written[i] = 0xa0U + i;
+	}
+
+	for (unsigned int i = 0U; i < 2U; i++) {
+		memcpy(dll_status, written, sizeof(dll_status));
+		zassert_ok(run_on_stack(status_write_on_stack, NULL));
+		zassert_equal(frame.call.err, SUCCESS, "Not written (%d)", frame.call.err);
+		eeprom_status_read(stored);
+		zassert_mem_equal(stored, written, sizeof(stored), "Written file not stored");
+		zassert_ok(run_on_stack(status_read_on_stack, NULL));
+		zassert_mem_equal(dll_status, written, sizeof(dll_status), "Not read back");
+
+		frame.coding = PHY_CODING_PN9;
+		start_rx_times(STATUS_WRITE_PERIOD);
+		zassert_ok(run_on_stack(set_idle_on_stack, NULL));
+
+		eeprom_status_read(stored);
+		zassert_mem_equal(stored, written, sizeof(stored), "Statistics in the EEPROM");
+		zassert_ok(run_on_stack(status_read_on_stack, NULL));
+		zassert_mem_equal(dll_status, written, DLL_STATS_OFFSET, "Rest of the file lost");
+		/* Both ratios are 1024 at most */
+		zassert_true(sys_get_be16(&dll_status[DLL_STATS_OFFSET]) <= 1024U);
+		zassert_true(sys_get_be16(&dll_status[DLL_STATS_OFFSET + 2U]) <= 1024U);
+
+		/* The middle of the statistics, and what surrounds them */
+		zassert_ok(blockdevice_read(persistent_files_blockdevice, part, address + 1U, 2U));
+		zassert_mem_equal(part, &dll_status[DLL_STATS_OFFSET + 1U], 2U);
+		zassert_ok(blockdevice_read(persistent_files_blockdevice, part, address - 1U, 2U));
+		zassert_mem_equal(part, &dll_status[DLL_STATS_OFFSET - 1U], 2U);
+	}
+}
+#endif /* CONFIG_SUB_IOT_FS_STORAGE_EEPROM */
+
+/*
+ * A response can come right after the request: the radio receives before the DLL status file is
+ * written, once every 100 scans wherever the file is stored.
  */
 ZTEST(sub_iot_phy, test_status_written_while_receiving)
 {
@@ -771,16 +1210,15 @@ ZTEST(sub_iot_phy, test_status_written_while_receiving)
 							     status_written));
 
 	frame.coding = PHY_CODING_PN9;
-	for (size_t i = 0; i < STATUS_WRITE_PERIOD; i++) {
-		zassert_ok(run_on_stack(start_rx_on_stack, NULL));
-		zassert_equal(frame.call.err, SUCCESS);
-	}
+	start_rx_times(STATUS_WRITE_PERIOD);
+	zassert_equal(status_writes, 1U, "%u writes", status_writes);
+	zassert_equal(status_write_mode, RADIO_MODE_RX, "Written in mode %u", status_write_mode);
+
+	start_rx_times(3U * STATUS_WRITE_PERIOD);
+	zassert_equal(status_writes, 4U, "%u writes", status_writes);
 
 	(void)d7ap_fs_unregister_file_modified_callback(D7A_FILE_DLL_STATUS_FILE_ID);
 	zassert_ok(run_on_stack(set_idle_on_stack, NULL));
-
-	zassert_equal(status_writes, 1U, "%u writes", status_writes);
-	zassert_equal(status_write_mode, RADIO_MODE_RX, "Written in mode %u", status_write_mode);
 }
 
 /*

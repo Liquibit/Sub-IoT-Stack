@@ -22,8 +22,13 @@ if(CONFIG_SUB_IOT_D7AP)
     ${ZEPHYR_SUB_IOT_MODULE_DIR}/stack/modules/d7ap
     ${ZEPHYR_SUB_IOT_CMAKE_DIR}/platform
   )
-  # The test makes the radio driver refuse transmissions, see src/test_phy.c
-  target_link_options(app PUBLIC -Wl,--wrap=lora_radio_send_async)
+  # The test makes the radio driver fail, and notes a restart of the device: see src/test_phy.c
+  target_link_options(app PUBLIC
+    -Wl,--wrap=lora_radio_send_async
+    -Wl,--wrap=lora_radio_recv_async
+    -Wl,--wrap=sub_iot_restart
+    -Wl,--wrap=z_impl_device_init
+  )
 
   # Two radios, one of each kind
   if(CONFIG_LORA_SX126X_EMUL AND CONFIG_LORA_SX127X_EMUL)
@@ -33,6 +38,11 @@ endif()
 
 if(CONFIG_SUB_IOT_MODEM_INTERFACE)
   target_sources(app PRIVATE src/test_uart.c)
+endif()
+
+if(CONFIG_SUB_IOT_WATCHDOG)
+  target_sources(app PRIVATE src/test_watchdog.c)
+  target_include_directories(app PRIVATE ${ZEPHYR_SUB_IOT_CMAKE_DIR}/platform)
 endif()
 
 if(CONFIG_SUB_IOT_FS_STORAGE_EEPROM)
