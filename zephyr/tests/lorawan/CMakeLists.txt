@@ -6,3 +6,6 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(sub_iot_lorawan)
 
 target_sources(app PRIVATE src/main.c)
+
+# The test makes uplinks fail
+target_link_options(app PUBLIC -Wl,--wrap=lorawan_send)

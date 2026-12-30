@@ -372,6 +372,15 @@ config SUB_IOT_LORAWAN_CONF_MSG_TRIES
 	  Number of transmissions of a confirmed uplink before it is reported
 	  as not acknowledged.
 
+config SUB_IOT_LORAWAN_REJOIN_UPLINKS
+	int "Unacknowledged uplinks before joining again"
+	default 16
+	range 1 255
+	help
+	  Number of confirmed uplinks in a row without an acknowledgement after
+	  which the next uplink joins the network again. A network server which
+	  lost the session ignores all uplinks until then.
+
 config SUB_IOT_LORAWAN_REQUEST_TIMEOUT
 	int "Longest join or uplink request in minutes"
 	default 1500 if LORAWAN_REGION_EU868 || LORAWAN_REGION_EU433 || LORAWAN_REGION_RU864

@@ -409,6 +409,10 @@ The other settings depend on the LoRaWAN backend:
   it to ``CONFIG_SUB_IOT_LORAWAN_CONF_MSG_TRIES`` for each confirmed uplink and to 1 after it, so
   the number selected by the network is not kept.
 
+A network server which lost the session of a device ignores its uplinks. After
+``CONFIG_SUB_IOT_LORAWAN_REJOIN_UPLINKS`` confirmed uplinks in a row without an acknowledgement, the
+next one joins the network again. A device which only sends unconfirmed uplinks cannot notice this.
+
 Each join request has a random DevNonce, as with bare-metal Sub-IoT. A network server which requires
 an increasing one, as LoRaWAN 1.0.4 specifies, needs the LoRaMac-node backend with
 ``CONFIG_LORAWAN_NVM_SETTINGS``. The largest record it stores takes 416 bytes, which has to fit in a

@@ -133,6 +133,19 @@ static void uplink_sent(uint8_t port, uint8_t len, const uint8_t *data)
 	}
 }
 
+/* Result of the next uplinks */
+static int uplink_result;
+
+int __real_lorawan_send(uint8_t port, uint8_t *data, uint8_t len, enum lorawan_message_type type);
+int __wrap_lorawan_send(uint8_t port, uint8_t *data, uint8_t len, enum lorawan_message_type type);
+
+int __wrap_lorawan_send(uint8_t port, uint8_t *data, uint8_t len, enum lorawan_message_type type)
+{
+	int err = __real_lorawan_send(port, data, len, type);
+
+	return (uplink_result != 0) ? uplink_result : err;
+}
+
 static void stack_call_task(void *arg)
 {
 	struct stack_call *call = arg;
@@ -179,12 +192,15 @@ void bootstrap(void *arg)
 
 static const uint8_t payload[] = {0xDE, 0xAD, 0xBE, 0xEF};
 
+/* Request an acknowledgement for the uplinks */
+static bool confirmed;
+
 /* Forward a return file data action to the LoRaWAN interface, the tag is stored in arg */
 static int forward_file_data(void *arg)
 {
 	alp_interface_config_lorawan_otaa_t config = {
 		.itf_id = ALP_ITF_ID_LORAWAN_OTAA,
-		.lorawan_session_config_otaa.request_ack = false,
+		.lorawan_session_config_otaa.request_ack = confirmed,
 		.lorawan_session_config_otaa.adr_enabled = false,
 		.lorawan_session_config_otaa.application_port = UPLINK_PORT,
 		.lorawan_session_config_otaa.data_rate = 0,
@@ -461,6 +477,45 @@ ZTEST(sub_iot_lorawan, test_rejoin_on_key_change)
 	run_on_stack(write_keys, keys);
 
 	join_network();
+	send_and_check_uplink();
+}
+
+static void send_failing_uplinks(unsigned int count)
+{
+	lorawan_session_result_t *result = (lorawan_session_result_t *)last_itf_status.itf_status;
+	struct uplink_msg uplink;
+	uint8_t tag_id;
+
+	uplink_result = -ETIMEDOUT;
+	for (unsigned int i = 0; i < count; i++) {
+		run_on_stack(forward_file_data, &tag_id);
+		zassert_ok(k_msgq_get(&uplinks, &uplink, TIMEOUT), "No uplink %u", i);
+		zassert_false(wait_completion().success);
+		zassert_equal(result->error_state, LORAWAN_STACK_ERROR_NACK);
+	}
+	uplink_result = 0;
+}
+
+/* A network server which lost the session acknowledges nothing until the device joins again */
+ZTEST(sub_iot_lorawan, test_rejoin_without_acknowledgements)
+{
+	struct uplink_msg uplink;
+	uint8_t tag_id;
+
+	/* Uplinks without acknowledgement tell nothing */
+	send_failing_uplinks(CONFIG_SUB_IOT_LORAWAN_REJOIN_UPLINKS + 1U);
+	send_and_check_uplink();
+
+	/* An acknowledged uplink starts the count again */
+	confirmed = true;
+	send_failing_uplinks(CONFIG_SUB_IOT_LORAWAN_REJOIN_UPLINKS - 1U);
+	run_on_stack(forward_file_data, &tag_id);
+	zassert_ok(k_msgq_get(&uplinks, &uplink, TIMEOUT), "No uplink");
+	zassert_true(wait_completion().success);
+
+	send_failing_uplinks(CONFIG_SUB_IOT_LORAWAN_REJOIN_UPLINKS);
+	join_network();
+	confirmed = false;
 	send_and_check_uplink();
 }
 

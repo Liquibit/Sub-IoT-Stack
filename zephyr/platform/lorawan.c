@@ -74,6 +74,8 @@ static bool wq_started;
 static bool lorawan_started;
 static bool inited;
 static enum lorawan_join_state join_state;
+/* Confirmed uplinks without acknowledgement in a row */
+static uint8_t unacked_uplinks;
 static bool join_in_progress;
 static bool keys_changed;
 static bool transmitting;
@@ -370,6 +372,7 @@ static void join_done_task(void *arg)
 	if (join_result == 0) {
 		LOG_INF("LoRaWAN network joined");
 		join_state = JOIN_STATE_JOINED;
+		unacked_uplinks = 0U;
 		/* As with Sub-IoT, only a join in progress or failed counts the attempts */
 		report_status(LORAWAN_STACK_JOINED, 0U);
 		return;
@@ -407,6 +410,9 @@ static void send_done_task(void *arg)
 	case 0:
 		status = LORAWAN_STACK_ERROR_OK;
 		attempts = tx_confirmed ? 1U : 0U;
+		if (tx_confirmed) {
+			unacked_uplinks = 0U;
+		}
 		break;
 	case -EMSGSIZE:
 		/* Too long for the data rate */
@@ -427,6 +433,13 @@ static void send_done_task(void *arg)
 	default:
 		status = LORAWAN_STACK_ERROR_NACK;
 		attempts = tx_confirmed ? CONFIG_SUB_IOT_LORAWAN_CONF_MSG_TRIES : 0U;
+		if (tx_confirmed && (join_state == JOIN_STATE_JOINED) &&
+		    (++unacked_uplinks >= CONFIG_SUB_IOT_LORAWAN_REJOIN_UPLINKS)) {
+			/* The network may have lost the session: the next uplink joins again */
+			LOG_WRN("%u uplinks not acknowledged, joining again", unacked_uplinks);
+			unacked_uplinks = 0U;
+			join_state = JOIN_STATE_NOT_JOINED;
+		}
 		break;
 	}
 
