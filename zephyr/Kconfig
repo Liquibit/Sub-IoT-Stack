@@ -372,6 +372,18 @@ config SUB_IOT_LORAWAN_CONF_MSG_TRIES
 	  Number of transmissions of a confirmed uplink before it is reported
 	  as not acknowledged.
 
+config SUB_IOT_LORAWAN_REQUEST_TIMEOUT
+	int "Longest join or uplink request in minutes"
+	default 1500 if LORAWAN_REGION_EU868 || LORAWAN_REGION_EU433 || LORAWAN_REGION_RU864
+	default 60
+	range 5 10080
+	help
+	  The device restarts when a join or uplink request does not end
+	  within this time, as after a transmission of which the radio never
+	  reports the end: no other request would ever be sent. It must be
+	  longer than any wait for the duty cycle, which can be 24 hours for
+	  joins in the regions with one.
+
 config SUB_IOT_LORAWAN_MIN_DATARATE
 	int "Lowest data rate"
 	default 1 if LORAWAN_REGION_US915

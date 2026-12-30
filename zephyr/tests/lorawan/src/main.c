@@ -15,6 +15,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/lorawan/emul.h>
 #include <zephyr/ztest.h>
+#include <zephyr/ztest_error_hook.h>
 
 #include "alp.h"
 #include "alp_layer.h"
@@ -767,3 +768,33 @@ static void lorawan_before(void *fixture)
 }
 
 ZTEST_SUITE(sub_iot_lorawan, NULL, lorawan_setup, lorawan_before, NULL, NULL);
+
+/* ztest only accepts a fault of the thread that announced it */
+static int expect_fault(void *arg)
+{
+	*(k_tid_t *)arg = k_current_get();
+	ztest_set_fault_valid(true);
+
+	return 0;
+}
+
+/* Last suite: an uplink that never ends blocks all others, so the device restarts */
+ZTEST(sub_iot_stuck, test_restart_during_endless_uplink)
+{
+	struct uplink_msg uplink;
+	k_tid_t stack_thread;
+	uint8_t tag_id;
+
+	k_msgq_purge(&uplinks);
+	hold_uplink = true;
+	run_on_stack(forward_file_data, &tag_id);
+	zassert_ok(k_msgq_get(&uplinks, &uplink, TIMEOUT), "No uplink");
+
+	k_sleep(K_MINUTES(CONFIG_SUB_IOT_LORAWAN_REQUEST_TIMEOUT - 1));
+	run_on_stack(expect_fault, &stack_thread);
+	k_sleep(K_SECONDS(62));
+	/* The assertion has stopped the stack, which is a restart in a device */
+	zassert_equal(k_thread_join(stack_thread, K_NO_WAIT), 0, "Still running");
+}
+
+ZTEST_SUITE(sub_iot_stuck, NULL, NULL, NULL, NULL, NULL);

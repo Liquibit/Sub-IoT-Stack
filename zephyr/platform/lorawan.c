@@ -32,6 +32,8 @@
 #include "scheduler.h"
 #include "timer.h"
 
+#include "sub_iot_platform.h"
+
 LOG_MODULE_DECLARE(sub_iot, CONFIG_SUB_IOT_LOG_LEVEL);
 
 /* Largest uplink, as in the LoRaWAN stack of Sub-IoT */
@@ -50,6 +52,9 @@ LOG_MODULE_DECLARE(sub_iot, CONFIG_SUB_IOT_LOG_LEVEL);
 
 #define JOIN_RETRY_INTERVAL                                                                        \
 	((timer_tick_t)CONFIG_SUB_IOT_LORAWAN_JOIN_RETRY_INTERVAL * TIMER_TICKS_PER_SEC)
+
+#define REQUEST_TIMEOUT                                                                            \
+	((timer_tick_t)CONFIG_SUB_IOT_LORAWAN_REQUEST_TIMEOUT * TIMER_TICKS_PER_SEC * 60U)
 
 enum lorawan_join_state {
 	JOIN_STATE_NOT_JOINED,
@@ -202,6 +207,29 @@ static void send_work_handler(struct k_work *work)
 static K_WORK_DEFINE(join_work, join_work_handler);
 static K_WORK_DEFINE(send_work, send_work_handler);
 
+/*
+ * The Zephyr LoRaWAN API waits for the end of a request without a limit, and cannot abort it: when
+ * the radio does not report the end of a transmission, no other request is ever possible
+ */
+static void request_timeout_task(void *arg)
+{
+	ARG_UNUSED(arg);
+
+	LOG_ERR("LoRaWAN request without an end");
+	sub_iot_restart();
+}
+
+static int submit_request(struct k_work *work)
+{
+	int ret = k_work_submit_to_queue(&lorawan_wq, work);
+
+	if (ret >= 0) {
+		(void)timer_post_task_delay(&request_timeout_task, REQUEST_TIMEOUT);
+	}
+
+	return ret;
+}
+
 /* As with Sub-IoT, ALP commands are accepted on any port, except those of an enabled service */
 static bool port_of_service(uint8_t port)
 {
@@ -289,7 +317,7 @@ static void join_task(void *arg)
 	}
 
 	join_in_progress = true;
-	if (k_work_submit_to_queue(&lorawan_wq, &join_work) < 0) {
+	if (submit_request(&join_work) < 0) {
 		join_in_progress = false;
 		join_state = JOIN_STATE_FAILED;
 		report_status(LORAWAN_STACK_JOIN_FAILED, join_trials);
@@ -317,6 +345,8 @@ static void stale_request_done(void)
 static void join_done_task(void *arg)
 {
 	ARG_UNUSED(arg);
+
+	timer_cancel_task(&request_timeout_task);
 
 	if (request_stale) {
 		stale_request_done();
@@ -363,6 +393,8 @@ static void send_done_task(void *arg)
 	uint8_t attempts = 1U;
 
 	ARG_UNUSED(arg);
+
+	timer_cancel_task(&request_timeout_task);
 
 	if (request_stale) {
 		stale_request_done();
@@ -471,6 +503,7 @@ error_t lorawan_stack_init_otaa(void)
 		(void)sched_register_task(&join_done_task);
 		(void)sched_register_task(&send_done_task);
 		(void)sched_register_task(&rx_task);
+		(void)sched_register_task(&request_timeout_task);
 		wq_started = true;
 	}
 
@@ -605,7 +638,7 @@ lorawan_stack_status_t lorawan_stack_send(uint8_t *payload, uint8_t length, uint
 	tx_confirmed = request_ack;
 	transmitting = true;
 
-	if (k_work_submit_to_queue(&lorawan_wq, &send_work) < 0) {
+	if (submit_request(&send_work) < 0) {
 		transmitting = false;
 		return LORAWAN_STACK_ERROR_UNKNOWN;
 	}
