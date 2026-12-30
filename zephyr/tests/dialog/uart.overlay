@@ -1,0 +1,20 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* The engineering mode needs the modem interface, on an emulated UART */
+
+/ {
+	chosen {
+		zephyr,sub-iot-uart = &uart_modem;
+	};
+
+	uart_modem: uart-modem {
+		compatible = "zephyr,uart-emul";
+		status = "okay";
+		current-speed = <115200>;
+		rx-fifo-size = <16>;
+		tx-fifo-size = <16>;
+	};
+};

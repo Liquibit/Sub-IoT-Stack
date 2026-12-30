@@ -67,6 +67,10 @@ void __assert_func(const char *, int, const char *, const char *);
 #endif
 #elif defined FRAMEWORK_DEBUG_ASSERT_MINIMAL
 # define assert(__e) ((__e) ? (void)0 : __assert_func (NULL, 0, NULL, NULL))
+#elif defined FRAMEWORK_DEBUG_ASSERT_HANDLER
+// platform specific handler, for platforms with an operating system
+void FRAMEWORK_DEBUG_ASSERT_HANDLER(const char *file, int line, const char *expression);
+# define assert(__e) ((__e) ? (void)0 : FRAMEWORK_DEBUG_ASSERT_HANDLER(__FILE__, __LINE__, #__e))
 #else
 # define assert(__e) ((__e) ? (void)0 : __assert_func (__FILE__, __LINE__, \
                                __ASSERT_FUNC, #__e))

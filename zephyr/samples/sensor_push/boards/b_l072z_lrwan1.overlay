@@ -1,0 +1,18 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	aliases {
+		watchdog0 = &iwdg;
+	};
+
+	chosen {
+		zephyr,sub-iot-eeprom = &eeprom;
+	};
+};
+
+&iwdg {
+	status = "okay";
+};

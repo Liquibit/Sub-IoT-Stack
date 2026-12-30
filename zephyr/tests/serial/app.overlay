@@ -1,0 +1,18 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	chosen {
+		zephyr,sub-iot-uart = &uart_modem;
+	};
+
+	uart_modem: uart-modem {
+		compatible = "zephyr,uart-emul";
+		status = "okay";
+		current-speed = <115200>;
+		rx-fifo-size = <2048>;
+		tx-fifo-size = <2048>;
+	};
+};

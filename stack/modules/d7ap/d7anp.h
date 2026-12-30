@@ -47,7 +47,9 @@ typedef struct packet packet_t;
 #define ALLOW_NEW_SSR_ENTRY_IN_BCAST 0x02
 
 #define FG_SCAN_TIMEOUT    200   // expressed in Ti, to be adjusted
-#define FG_SCAN_STARTUP_TIME 3   // to be adjusted per platform
+#ifndef FG_SCAN_STARTUP_TIME
+#define FG_SCAN_STARTUP_TIME 3   // to be adjusted per platform, or set in MODULE_D7AP_defs.h
+#endif
 #define CLK_ACCURACY_100_MS 1 // safety margin to start the FG scan before the designated ETA, this represents the amount of ticks the used clock can stray in 100 ms (in this case an accuracy of 1%)
 
 
@@ -62,7 +64,7 @@ typedef struct {
         uint8_t raw;
         struct {
             uint8_t nls_method : 4;
-            d7ap_addressee_id_type_t origin_id_type : 2;
+            uint8_t origin_id_type : 2; /* d7ap_addressee_id_type_t */
             bool hop_enabled : 1;
             bool origin_void : 1;
         };
@@ -80,8 +82,10 @@ void d7anp_signal_transmission_failure();
 void d7anp_signal_packet_transmitted(packet_t* packet);
 void d7anp_process_received_packet(packet_t* packet);
 void d7anp_set_foreground_scan_timeout(timer_tick_t timeout);
+bool d7anp_is_foreground_scanning();
 void d7anp_start_foreground_scan();
 void d7anp_stop_foreground_scan();
+uint8_t d7anp_auth_len(packet_t* packet);
 uint8_t d7anp_secure_payload(packet_t* packet, uint8_t* payload, uint8_t payload_len);
 
 #endif /* D7ANP_H_ */

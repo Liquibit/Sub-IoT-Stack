@@ -97,7 +97,7 @@ FRAMEWORK_HEADER_DEFINE(BOOL FRAMEWORK_CONSOLE_ENABLED)
 SET(FRAMEWORK_SHELL_ENABLED "FALSE" CACHE BOOL "Configures if the shell over console is enabled")
 FRAMEWORK_HEADER_DEFINE(BOOL FRAMEWORK_SHELL_ENABLED)
 
-SET(FRAMEWORK_TIMER_STACK_SIZE "10" CACHE STRING "The number of simultaneous timer events that can be scheduled. Increase this if you have lots of concurrent timers")
+SET(FRAMEWORK_TIMER_STACK_SIZE "12" CACHE STRING "The number of simultaneous timer events that can be scheduled. Increase this if you have lots of concurrent timers")
 FRAMEWORK_HEADER_DEFINE(NUMBER FRAMEWORK_TIMER_STACK_SIZE)
 
 SET(FRAMEWORK_TIMER_RESOLUTION "1MS" CACHE STRING "The frequency of the framework timer. One of '1MS' (1024 ticks per second) or '32K' (32768 ticks per second)")

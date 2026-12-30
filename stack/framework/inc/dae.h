@@ -55,9 +55,9 @@ typedef enum { ROOT_AUTH = 0, USER_AUTH = 1, GUEST_AUTH = 2 } authentication_t;
 
 typedef struct __attribute__((__packed__))
 {
-    fs_storage_class_t storage_class : 2;
+    uint8_t storage_class : 2; /* fs_storage_class_t */
     uint8_t _rfu : 2;
-    dae_act_condition_t action_condition : 3;
+    uint8_t action_condition : 3; /* dae_act_condition_t */
     bool action_protocol_enabled : 1;
 } d7ap_fs_file_properties_t;
 

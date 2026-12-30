@@ -68,8 +68,8 @@ typedef struct __attribute__((__packed__)){
     union {
         uint16_t raw_itf_ctrl;
         struct{
-            itf_ctrl_action_t action;
-            alp_itf_id_t interface;
+            uint8_t action; /* itf_ctrl_action_t */
+            uint8_t interface; /* alp_itf_id_t */
         };
     };
 } itf_ctrl_t;
@@ -87,6 +87,13 @@ void alp_layer_init(alp_init_args_t* init_args, bool forward_unsollicited_over_s
  * \param interface
  */
 void alp_layer_register_interface(alp_interface_t* interface);
+
+/*!
+ * \brief Restart the interface of the interface control file, for when it does not seem to work anymore. The commands
+ * forwarded over it are completed with an error. The file is not written: an interface which was stopped stays stopped,
+ * and a reset at any moment leaves nothing stopped. To be called from a task.
+ */
+void alp_layer_restart_interface();
 
 /*!
  * \brief Allocates an alp_command_t instance from the pool. Commands are always free-ed by ALP layer when completed.
@@ -124,9 +131,19 @@ void alp_layer_free_itf_commands(uint8_t forward_itf_id);
 void alp_layer_free_commands();
 
 /*!
+ * \brief Frees all commands in the ALP layer as well, and reports those of the application with a tag request to
+ * `alp_command_completed_cb` as failed: it did not ask for this, and waits for their end.
+ */
+void alp_layer_abort_commands();
+
+/*!
  * \brief Processes the ALP command in an asynchronous way
  * \param Command Pointer to a command which should be allocated by calling `alp_layer_command_alloc()`. The command will be free-ed by ALP layer.
  * \return True if response payload is to be expected
+ *
+ * A command of the application with a tag request, which is invalid or fails before it is forwarded, is reported to
+ * `alp_command_completed_cb` as failed. A command of the serial interface which requests a response gets a tag response
+ * with the error bit then.
  */
 bool alp_layer_process(alp_command_t* command);
 
@@ -149,7 +166,7 @@ void alp_layer_received_response(uint16_t trans_id, uint8_t* payload, uint8_t pa
  */
 void alp_layer_forwarded_command_completed(uint16_t trans_id, error_t* error, alp_interface_status_t* status, bool command_completed);
 
-#ifdef MODULE_D7AP
+#if defined(MODULE_D7AP) || defined(MODULE_LORAWAN)
 /*!
  * \brief Process a command triggered by D7A Action Protocol, where the resut of the command will be transmitted over the supplied interface
  * \param interface_config The interface config to transmit the response on

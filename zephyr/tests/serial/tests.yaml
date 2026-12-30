@@ -1,0 +1,32 @@
+common:
+  tags:
+    - sub-iot
+  modules:
+    - sub-iot
+  platform_allow:
+    - native_sim
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim
+tests:
+  sub_iot.serial: {}
+  sub_iot.serial.no_uart:
+    extra_args: TEST_NO_UART=y
+    extra_dtc_overlay_files:
+      - app.overlay
+      - no_uart.overlay
+  sub_iot.serial.alp:
+    # With an emulated radio, which a test has send
+    extra_args: TEST_ALP=y
+    extra_dtc_overlay_files:
+      - app.overlay
+      - phy.overlay
+    extra_configs:
+      - CONFIG_SUB_IOT_ALP_SERIAL_INTERFACE=y
+      - CONFIG_GPIO=y
+      - CONFIG_LORA=y
+      - CONFIG_LORA_MODULE_BACKEND_NATIVE=y
+      - CONFIG_SPI_EMUL=y
+      - CONFIG_GPIO_EMUL=y
+      # Time the radio finer than the 1 ms of the Sub-IoT timer
+      - CONFIG_SYS_CLOCK_TICKS_PER_SEC=10000

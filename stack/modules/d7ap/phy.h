@@ -61,9 +61,7 @@ typedef enum
 typedef enum
 {
     PHY_CLASS_LO_RATE = 0x00, // 9.6 kbps
-#ifdef USE_SX127X
     PHY_CLASS_LORA = 0x01, // LoRa SF9, BW 125, CR 4/5. Note this is _not_ part of D7A spec (for now), and subject to change (or removal)
-#endif
     PHY_CLASS_NORMAL_RATE = 0x02, // 55.555 kbps
     PHY_CLASS_HI_RATE = 0x03 // 166.667 kbps
 } phy_channel_class_t;
@@ -99,9 +97,9 @@ typedef enum
  */
 typedef struct
 {
-    phy_coding_t ch_coding: 2;          /**< The 'coding' field in the channel header */
-    phy_channel_class_t ch_class: 2;    /**< The 'class' field in the channel header */
-    phy_channel_band_t ch_freq_band: 3; /**< The frequency 'band' field in the channel header */
+    uint8_t ch_coding: 2; /**< phy_coding_t: The 'coding' field in the channel header */
+    uint8_t ch_class: 2; /**< phy_channel_class_t: The 'class' field in the channel header */
+    uint8_t ch_freq_band: 3; /**< phy_channel_band_t: The frequency 'band' field in the channel header */
     uint8_t _rfu: 1;
 } phy_channel_header_t;
 

@@ -1,0 +1,25 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Sub-IoT ALP module settings, derived from Kconfig. */
+
+#ifndef SUB_IOT_ZEPHYR_CONFIG_MODULE_ALP_DEFS_H_
+#define SUB_IOT_ZEPHYR_CONFIG_MODULE_ALP_DEFS_H_
+
+#include <zephyr/autoconf.h>
+
+#define MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT CONFIG_SUB_IOT_ALP_MAX_ACTIVE_COMMAND_COUNT
+
+#ifdef CONFIG_SUB_IOT_ALP_SERIAL_INTERFACE
+#define MODULE_ALP_SERIAL_INTERFACE_ENABLED
+#endif
+#ifdef CONFIG_SUB_IOT_ALP_LOCK_KEY_FILES
+#define MODULE_ALP_LOCK_KEY_FILES
+#endif
+#ifdef CONFIG_SUB_IOT_LOG_ALP
+#define MODULE_ALP_LOG_ENABLED
+#endif
+
+#endif /* SUB_IOT_ZEPHYR_CONFIG_MODULE_ALP_DEFS_H_ */

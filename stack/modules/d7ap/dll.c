@@ -82,11 +82,11 @@ static dll_state_t NGDEF(_dll_state) = DLL_STATE_STOPPED;
 static packet_t* NGDEF(_current_packet);
 #define current_packet NG(_current_packet)
 
-// CSMA-CA parameters
-static int16_t NGDEF(_dll_tca);
+// CSMA-CA parameters. The congestion timeout of a LoRa request does not fit in 16 bits.
+static int32_t NGDEF(_dll_tca);
 #define dll_tca NG(_dll_tca)
 
-static int16_t NGDEF(_dll_to);
+static int32_t NGDEF(_dll_to);
 #define dll_to NG(_dll_to)
 
 static uint16_t NGDEF(_dll_slot_duration);
@@ -94,9 +94,6 @@ static uint16_t NGDEF(_dll_slot_duration);
 
 static uint32_t NGDEF(_dll_cca_started);
 #define dll_cca_started NG(_dll_cca_started)
-
-static bool NGDEF(_process_received_packets_after_tx);
-#define process_received_packets_after_tx NG(_process_received_packets_after_tx)
 
 static bool NGDEF(_resume_fg_scan);
 #define resume_fg_scan NG(_resume_fg_scan)
@@ -158,11 +155,6 @@ static timer_event dll_scan_automation_timer;
  * D7A timer used to start a background scan
  */
 static timer_event dll_background_scan_timer;
-
-/*!
- * D7A timer used to delay the processing of a received packet
- */
-static timer_event dll_process_received_packet_timer;
 
 static void switch_state(dll_state_t next_state)
 {
@@ -239,7 +231,8 @@ static void switch_state(dll_state_t next_state)
         break;
     case DLL_STATE_CCA_FAIL:
         assert(dll_state == DLL_STATE_CCA1 || dll_state == DLL_STATE_CCA2
-                || dll_state == DLL_STATE_CSMA_CA_STARTED || dll_state == DLL_STATE_CSMA_CA_RETRY);
+                || dll_state == DLL_STATE_CSMA_CA_STARTED || dll_state == DLL_STATE_CSMA_CA_RETRY
+                || dll_state == DLL_STATE_TX_FOREGROUND);
         dll_state = next_state;
         DPRINT("Switched to DLL_STATE_CCA_FAIL");
         break;
@@ -312,9 +305,10 @@ void start_background_scan()
     if(rx_nf_method == D7ADLL_MEDIAN_OF_THREE) { 
         uint8_t position = get_position_channel();
         //if current_channel in array of channels AND gotten rssi_thr smaller than pre-programmed Ecca
-        if(position != UINT8_MAX && (config.rssi_thr <= - current_access_profile.subbands[0].cca)) {
+        //a scan which failed before it measured leaves the threshold as it was: that is no noise measurement
+        if(position != UINT8_MAX && config.rssi_thr != E_CCA && (config.rssi_thr <= - current_access_profile.subbands[0].cca)) {
             //rotate measurements and add new at the end
-            memcpy(noisefl_last_measurements[position], &noisefl_last_measurements[position][1], 2);
+            memmove(noisefl_last_measurements[position], &noisefl_last_measurements[position][1], 2);
             noisefl_last_measurements[position][2] = - config.rssi_thr;
         }
 
@@ -333,8 +327,17 @@ void dll_stop_background_scan()
 
 void dll_signal_packet_received(packet_t* packet)
 {
-    assert((dll_state == DLL_STATE_IDLE && process_received_packets_after_tx) || dll_state == DLL_STATE_FOREGROUND_SCAN || dll_state == DLL_STATE_SCAN_AUTOMATION);
     assert(packet != NULL);
+
+    // The radio may still have received a frame before an own transmission or the end of the scan stopped it. It is lost,
+    // as when it had come a moment later: the upper layers do not expect a frame anymore.
+    if (dll_state != DLL_STATE_FOREGROUND_SCAN && dll_state != DLL_STATE_SCAN_AUTOMATION)
+    {
+        DPRINT("Not scanning, received packet dropped");
+        packet_queue_free_packet(packet);
+        return;
+    }
+
     DPRINT("Processing received packet");
 
     if (packet->type != BACKGROUND_ADV)
@@ -348,27 +351,10 @@ void dll_signal_packet_received(packet_t* packet)
         guarded_channel = true;
     }
 
-    if (is_tx_busy())
-    {
-        // this notification might be received while a TX is busy (for example after scheduling an execute_cca()).
-        // make sure we don't start processing this packet before the TX is completed.
-        // will be invoked again by packet_transmitted() or an CSMA failed.
-        DPRINT("Postpone the processing of the received packet after Tx is completed");
-        process_received_packets_after_tx = true;
-        dll_process_received_packet_timer.arg = packet;
-        return;
-    }
-
     packet_queue_mark_processing(packet);
     packet_disassemble(packet);
 
     // TODO check if more received packets are pending
-}
-
-static void packet_received(void *arg)
-{
-    dll_signal_packet_received((packet_t*)arg);
-
 }
 
 void dll_signal_packet_transmitted(packet_t* packet)
@@ -381,14 +367,6 @@ void dll_signal_packet_transmitted(packet_t* packet)
 
     switch_state(DLL_STATE_IDLE);
     d7anp_signal_packet_transmitted(packet);
-
-    if (process_received_packets_after_tx)
-    {
-        dll_process_received_packet_timer.next_event = 0;
-        error_t rtc = timer_add_event(&dll_process_received_packet_timer);
-        assert(rtc == SUCCESS);
-        process_received_packets_after_tx = false;
-    }
 
     if (resume_fg_scan)
     {
@@ -424,6 +402,19 @@ static void discard_tx()
     switch_state(DLL_STATE_IDLE);
 }
 
+/* The radio did not start the transmission: end it as a failed CCA, so the upper layers go on */
+static void signal_tx_not_started()
+{
+    log_print_error_string("DLL: transmission not started");
+
+    // nothing is on air: the channel is not ours, and execute_csma_ca() must not transmit again
+    guarded_channel = false;
+    switch_state(DLL_STATE_CCA_FAIL);
+    dll_csma_timer.next_event = 0;
+    error_t rtc = timer_add_event(&dll_csma_timer);
+    assert(rtc == SUCCESS);
+}
+
 static void cca_rssi_valid(int16_t cur_rssi)
 {
     DPRINT("cca_rssi_valid @%i", timer_get_counter_value());
@@ -437,9 +428,12 @@ static void cca_rssi_valid(int16_t cur_rssi)
         if((tx_nf_method == D7ADLL_MEDIAN_OF_THREE || rx_nf_method == D7ADLL_MEDIAN_OF_THREE))
         {
             uint8_t position = get_position_channel();
-            memcpy(noisefl_last_measurements[position], &noisefl_last_measurements[position][1], 2);
-            noisefl_last_measurements[position][2] = - cur_rssi;
-            median_measured_noisefloor(position);
+            if(position != UINT8_MAX)
+            {
+                memmove(noisefl_last_measurements[position], &noisefl_last_measurements[position][1], 2);
+                noisefl_last_measurements[position][2] = - cur_rssi;
+                median_measured_noisefloor(position);
+            }
         }
         if (dll_state == DLL_STATE_CCA1)
         {
@@ -480,7 +474,8 @@ static void cca_rssi_valid(int16_t cur_rssi)
                 err = phy_send_packet(&current_packet->hw_radio_packet, &current_packet->phy_config.tx, &dll_signal_packet_transmitted);
             }
 
-            assert(err == SUCCESS);
+            if (err != SUCCESS)
+                signal_tx_not_started();
             return;
         }
     }
@@ -520,8 +515,8 @@ static void execute_csma_ca(void *arg)
         && guarded_channel) {
         DPRINT("Guarded channel, UNC CSMA-CA");
         switch_state(DLL_STATE_TX_FOREGROUND);
-        error_t rtc = phy_send_packet(&current_packet->hw_radio_packet, &current_packet->phy_config.tx, &dll_signal_packet_transmitted);
-        assert(rtc == SUCCESS);
+        if (phy_send_packet(&current_packet->hw_radio_packet, &current_packet->phy_config.tx, &dll_signal_packet_transmitted) != SUCCESS)
+            signal_tx_not_started();
         return;
     }
 
@@ -529,7 +524,7 @@ static void execute_csma_ca(void *arg)
     {
         case DLL_STATE_CSMA_CA_STARTED:
         {
-            uint16_t dll_tc;
+            uint32_t dll_tc;
 
             // in case of response, use the Tc parameter provided in the request
             if (current_packet->type == RESPONSE_TO_UNICAST || current_packet->type == RESPONSE_TO_BROADCAST)
@@ -542,7 +537,7 @@ static void execute_csma_ca(void *arg)
              * we substract also 1 tick to take into account also the switching
              * time required in the transceiver.
              */
-            dll_tca = dll_tc - current_packet->tx_duration - t_g - 1;
+            dll_tca = (int32_t)dll_tc - current_packet->tx_duration - t_g - 1;
             dll_cca_started = timer_get_counter_value();
             DPRINT("Tca= %i with Tc %i and Ttx %i", dll_tca, dll_tc, current_packet->tx_duration);
 
@@ -563,7 +558,7 @@ static void execute_csma_ca(void *arg)
                 break;
             }
 
-            uint16_t t_offset = 0;
+            timer_tick_t t_offset = 0;
 
             if (current_packet->type == RESPONSE_TO_BROADCAST)
                 csma_ca_mode = CSMA_CA_MODE_RAIND;
@@ -583,11 +578,11 @@ static void execute_csma_ca(void *arg)
                 case CSMA_CA_MODE_RAIND:
                 {
                     dll_slot_duration = current_packet->tx_duration;
-                    uint16_t max_nr_slots = dll_tca / dll_slot_duration;
+                    uint32_t max_nr_slots = dll_tca / dll_slot_duration;
 
                     if (max_nr_slots)
                     {
-                        uint16_t slots_wait = get_rnd() % max_nr_slots;
+                        uint32_t slots_wait = get_rnd() % max_nr_slots;
                         t_offset = slots_wait * dll_slot_duration;
                         DPRINT("RAIND: slot %i of %i", slots_wait, max_nr_slots);
                     }
@@ -643,18 +638,18 @@ static void execute_csma_ca(void *arg)
 
             dll_tca = dll_to;
             dll_cca_started = timer_get_counter_value();
-            uint16_t t_offset = 0;
+            timer_tick_t t_offset = 0;
 
             switch(csma_ca_mode)
             {
                 case CSMA_CA_MODE_AIND:
                 case CSMA_CA_MODE_RAIND:
                 {
-                    uint16_t max_nr_slots = dll_tca / dll_slot_duration;
+                    uint32_t max_nr_slots = dll_tca / dll_slot_duration;
 
                     if (max_nr_slots)
                     {
-                        uint16_t slots_wait = get_rnd() % max_nr_slots;
+                        uint32_t slots_wait = get_rnd() % max_nr_slots;
                         t_offset = slots_wait * dll_slot_duration;
                         DPRINT("RAIND: wait %i slots of %i", slots_wait, max_nr_slots);
                     }
@@ -692,13 +687,6 @@ static void execute_csma_ca(void *arg)
             // TODO hw_radio_set_idle();
             switch_state(DLL_STATE_IDLE);
             d7anp_signal_transmission_failure();
-            if (process_received_packets_after_tx)
-            {
-                dll_process_received_packet_timer.next_event = 0;
-                error_t rtc = timer_add_event(&dll_process_received_packet_timer);
-                assert(rtc == SUCCESS);
-                process_received_packets_after_tx = false;
-            }
 
             if (resume_fg_scan)
             {
@@ -750,9 +738,14 @@ static void save_noise_floor(uint8_t position) {
     d7ap_fs_write_file(D7A_FILE_PHY_STATUS_FILE_ID, D7A_FILE_PHY_STATUS_MINIMUM_SIZE, (uint8_t*) channels, phy_status_channel_counter * sizeof(channel_status_t), ROOT_AUTH);
 }
 
+bool dll_is_idle()
+{
+    return dll_state == DLL_STATE_IDLE || dll_state == DLL_STATE_SCAN_AUTOMATION;
+}
+
 void dll_execute_scan_automation()
 {
-    if (!(dll_state == DLL_STATE_IDLE || dll_state == DLL_STATE_SCAN_AUTOMATION))
+    if (!dll_is_idle())
         return;
 
     // first make sure the background scan timer is stopped and the pending task canceled
@@ -768,7 +761,23 @@ void dll_execute_scan_automation()
      * By default, subprofile[0] is selected and subband[0] is used.
      */
 
-    if(current_access_profile.subprofiles[0].subband_bitmap == 0)
+    // The Scan Automation TSCHED is obtained as the minimum of all selected subprofiles' TSCHED.
+    uint16_t scan_period;
+    tsched = (uint16_t)~0;
+    for(uint8_t i = 0; i < SUBPROFILES_NB; i++)
+    {
+        // Only consider the selectable subprofiles (having their Access Mask bits set to 1 and having non-void subband bitmaps)
+        if ((ACCESS_MASK(active_access_class) & (0x01 << i)) && current_access_profile.subprofiles[i].subband_bitmap)
+        {
+            scan_period = CT_DECOMPRESS(current_access_profile.subprofiles[i].scan_automation_period);
+            if ((tsched == (uint16_t)~0) || (scan_period < tsched))
+                tsched = scan_period;
+        }
+    }
+
+    // The access mask may also select no subprofile that has channels. The configuration is stored: an assert would fail
+    // again at each boot.
+    if(current_access_profile.subprofiles[0].subband_bitmap == 0 || tsched == (uint16_t)~0)
     {
         DPRINT("Scan autom ch list is void, not entering scan\n");
         hw_radio_set_idle();
@@ -784,31 +793,15 @@ void dll_execute_scan_automation()
         .channel_id.center_freq_index = current_access_profile.subbands[0].channel_index_start,
     };
 
-    // The Scan Automation TSCHED is obtained as the minimum of all selected subprofiles' TSCHED.
-    uint16_t scan_period;
-    tsched = (uint16_t)~0;
-    for(uint8_t i = 0; i < SUBPROFILES_NB; i++)
-    {
-        // Only consider the selectable subprofiles (having their Access Mask bits set to 1 and having non-void subband bitmaps)
-        if ((ACCESS_MASK(active_access_class) & (0x01 << i)) && current_access_profile.subprofiles[i].subband_bitmap)
-        {
-            scan_period = CT_DECOMPRESS(current_access_profile.subprofiles[i].scan_automation_period);
-            if ((tsched == (uint16_t)~0) || (scan_period < tsched))
-                tsched = scan_period;
-        }
-    }
-
-    // tsched is necessarily set because at least one selectable subprofile should be found
-    assert(tsched != (uint16_t)~0);
-
     /*
      * If the scan automation period (To) is set to 0, the scan type is set to
-     * foreground,
+     * foreground. There is no background scan with LoRa: a device which is configured for one would never hear anything.
      */
-    if (tsched == 0)
+    if (tsched == 0 || current_access_profile.channel_header.ch_class == PHY_CLASS_LORA)
     {
         rx_cfg.syncword_class = PHY_SYNCWORD_CLASS1;
         current_channel_id = rx_cfg.channel_id;
+        // the PHY starts the reception again by itself when the radio fails
         phy_start_rx(&current_channel_id, PHY_SYNCWORD_CLASS1, &dll_signal_packet_received);
     }
     else
@@ -817,12 +810,7 @@ void dll_execute_scan_automation()
         current_channel_id = rx_cfg.channel_id;
 
         // compute Ecca = NF + Eccao
-        if (rx_nf_method == D7ADLL_FIXED_NOISE_FLOOR)
-        {
-            //Use the default channel CCA threshold
-            E_CCA = - current_access_profile.subbands[0].cca; // Eccao is set to 0 dB
-        } 
-        else if(rx_nf_method == D7ADLL_MEDIAN_OF_THREE) 
+        if(rx_nf_method == D7ADLL_MEDIAN_OF_THREE)
         {
             uint8_t position = get_position_channel();
             median_measured_noisefloor(position);
@@ -830,10 +818,13 @@ void dll_execute_scan_automation()
         }
         else
         {
-          // TODO support the Slow RSSI Variation computation method" and possibly add other methods
-          assert(false);
+            //Use the default channel CCA threshold
+            E_CCA = - current_access_profile.subbands[0].cca; // Eccao is set to 0 dB
         }
         DPRINT("E_CCA %i", E_CCA);
+
+        // A dialog can end with a transmission or a failed CCA, which leave the radio in standby or receiving
+        hw_radio_set_idle();
 
         // If TSCHED > 0, an independent scheduler is set to generate regular scan start events at TSCHED rate.
         DPRINT("Perform a dll background scan at the end of TSCHED (%d ticks)", tsched);
@@ -861,7 +852,12 @@ static void conf_file_changed_callback(uint8_t file_id)
     // if the access class has been modified, update the current access profile
     if (active_access_class != scan_access_class)
     {
-        d7ap_fs_read_access_class(ACCESS_SPECIFIER(scan_access_class), &current_access_profile);
+        if (d7ap_fs_read_access_class(ACCESS_SPECIFIER(scan_access_class), &current_access_profile) != 0)
+        {
+            // keep listening with the current one, so that the file can still be corrected
+            log_print_error_string("DLL: no access profile for access class 0x%02x", scan_access_class);
+            return;
+        }
         active_access_class = scan_access_class;
 
         // when doing scan automation restart this
@@ -901,6 +897,13 @@ void dll_notify_dialog_terminated()
     dll_execute_scan_automation();
 }
 
+/* The method comes from a file: use the fixed noise floor for the ones which are not implemented */
+static uint8_t supported_nf_method(uint8_t nf_method)
+{
+    // TODO support the Slow RSSI Variation computation method and possibly add other methods
+    return nf_method == D7ADLL_MEDIAN_OF_THREE ? nf_method : D7ADLL_FIXED_NOISE_FLOOR;
+}
+
 void dll_init()
 {
     assert(dll_state == DLL_STATE_STOPPED);
@@ -912,7 +915,6 @@ void dll_init()
     timer_init_event(&dll_csma_timer, &execute_csma_ca);
     timer_init_event(&dll_scan_automation_timer, &execute_scan_automation);
     timer_init_event(&dll_background_scan_timer, &start_background_scan);
-    timer_init_event(&dll_process_received_packet_timer, &packet_received);
 
     phy_init();
 
@@ -931,8 +933,8 @@ void dll_init()
     if (d7ap_fs_read_file(D7A_FILE_DLL_CONF_FILE_ID, D7A_FILE_DLL_CONF_NF_CTRL_OFFSET, &nf_ctrl, &length, ROOT_AUTH) != 0)
         nf_ctrl = (D7ADLL_FIXED_NOISE_FLOOR << 4) & 0x0F; // set default NF computation method if the setting is not present
 
-    tx_nf_method = (nf_ctrl >> 4) & 0x0F;
-    rx_nf_method = nf_ctrl & 0x0F;
+    tx_nf_method = supported_nf_method((nf_ctrl >> 4) & 0x0F);
+    rx_nf_method = supported_nf_method(nf_ctrl & 0x0F);
 
     dll_state = DLL_STATE_IDLE;
 
@@ -940,7 +942,6 @@ void dll_init()
     active_access_class = d7ap_fs_read_dll_conf_active_access_class();
     d7ap_fs_read_access_class(ACCESS_SPECIFIER(active_access_class), &current_access_profile);
 
-    process_received_packets_after_tx = false;
     resume_fg_scan = false;
 
     d7ap_fs_register_file_modified_callback(D7A_FILE_DLL_CONF_FILE_ID, &conf_file_changed_callback);
@@ -968,7 +969,6 @@ void dll_stop()
     timer_cancel_event(&dll_csma_timer);
     timer_cancel_event(&dll_scan_automation_timer);
     timer_cancel_event(&dll_background_scan_timer);
-    timer_cancel_event(&dll_process_received_packet_timer);
 
     d7ap_fs_unregister_file_modified_callback(D7A_FILE_DLL_CONF_FILE_ID);
 
@@ -976,6 +976,13 @@ void dll_stop()
     engineering_mode_stop();
 #endif
     phy_stop();
+}
+
+/* End a transmission which is not possible, before its CSMA-CA */
+static void signal_tx_refused()
+{
+    resume_fg_scan = false;
+    d7anp_signal_transmission_failure();
 }
 
 void dll_tx_frame(packet_t* packet)
@@ -1033,7 +1040,13 @@ void dll_tx_frame(packet_t* packet)
     }
     else
     {
-        d7ap_fs_read_access_class(packet->d7anp_addressee->access_specifier, &remote_access_profile);
+        if (d7ap_fs_read_access_class(packet->d7anp_addressee->access_specifier, &remote_access_profile) != 0)
+        {
+            log_print_error_string("DLL: no access profile for access class 0x%02x", packet->d7anp_addressee->access_class);
+            signal_tx_refused();
+            return;
+        }
+
         /*
          * For now the access mask and the subband bitmap are not used
          * By default, subprofile[0] is selected and subband[0] is used
@@ -1083,25 +1096,25 @@ void dll_tx_frame(packet_t* packet)
         current_channel_id = packet->phy_config.tx.channel_id;
 
         // compute Ecca = NF + Eccao
-        if (tx_nf_method == D7ADLL_FIXED_NOISE_FLOOR)
-        {
-            //Use the default channel CCA threshold
-            E_CCA = - remote_access_profile.subbands[0].cca; // Eccao is set to 0 dB
-            DPRINT("fixed floor: E_CCA %i", E_CCA);
-        }
-        else if(tx_nf_method == D7ADLL_MEDIAN_OF_THREE)
+        if(tx_nf_method == D7ADLL_MEDIAN_OF_THREE)
         {
             uint8_t position = get_position_channel();
             median_measured_noisefloor(position);
         }
         else
         {
-          // TODO support the Slow RSSI Variation computation method" and possibly add other methods
-          assert(false);
+            //Use the default channel CCA threshold
+            E_CCA = - remote_access_profile.subbands[0].cca; // Eccao is set to 0 dB
+            DPRINT("fixed floor: E_CCA %i", E_CCA);
         }
     }
 
-    packet_assemble(packet);
+    if (!packet_assemble(packet))
+    {
+        DPRINT("Packet does not fit in a frame");
+        signal_tx_refused();
+        return;
+    }
 
     packet->tx_duration = phy_calculate_tx_duration(current_channel_id.channel_header.ch_class,
                                                     current_channel_id.channel_header.ch_coding,
@@ -1172,6 +1185,10 @@ void dll_start_foreground_scan()
 void dll_stop_foreground_scan()
 {
     DPRINT("Stop FG scan @ %i\n", timer_get_counter_value());
+
+    // also when the scan was interrupted by a transmission: it would start again without anything to end it
+    resume_fg_scan = false;
+
     if(dll_state == DLL_STATE_IDLE)
         return;
 

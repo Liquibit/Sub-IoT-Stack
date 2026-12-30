@@ -53,7 +53,20 @@ typedef struct d7asp_master_session d7asp_master_session_t;
 
 void d7asp_init();
 void d7asp_stop();
-uint8_t d7asp_master_session_create(d7ap_session_config_t* d7asp_master_session_config);
+
+/**
+ * @brief Creates a session, or returns the current one when it is for the same addressee.
+ *
+ * There is one session. A dormant one waits for its timeout or for a request of its addressee, and its requests are only
+ * completed after that. A request for the same addressee joins it and waits too, also without a dormant timeout. One for
+ * another addressee is refused until the session has ended: sent early, the dormant requests would be lost when the
+ * addressee only listens after its own message.
+ *
+ * A session which cannot be sent within 128 s, because another device keeps its dialog going, is completed as failed.
+ *
+ * @returns The token of the session, 0 when the request cannot be queued now
+ */
+uint8_t d7asp_master_session_create(d7ap_session_config_t* d7asp_master_session_config, uint8_t request_length);
 
 uint8_t d7asp_queue_request(uint8_t session_token, uint8_t* alp_payload_buffer, uint8_t alp_payload_length, uint8_t expected_alp_response_length);
 
@@ -64,6 +77,12 @@ error_t d7asp_send_response(uint8_t* payload, uint8_t length);
  * the flag extension is set and all requests are handled.
  */
 void d7asp_process_received_response(packet_t* packet, bool extension);
+
+/**
+ * @brief Whether an unsolicited request can be processed now. It cannot while requests of an own session are to be sent, or
+ * while the previous one still waits for the response of the upper layer.
+ */
+bool d7asp_is_ready_for_request();
 
 /**
  * @brief Processes an unsolicited incoming request
@@ -91,6 +110,11 @@ void d7asp_signal_dialog_terminated();
  * @brief Called by TP to signal the transaction is terminated
  */
 void d7asp_signal_transaction_terminated();
+
+/**
+ * @brief Called by TP to signal that no request came in the listen period announced by another device
+ */
+void d7asp_signal_listen_period_expired();
 
 #endif /* D7ASP_H_ */
 

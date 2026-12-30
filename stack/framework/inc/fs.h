@@ -76,7 +76,7 @@ typedef enum
 typedef struct  __attribute__((__packed__))
 {
     uint32_t length;
-    fs_storage_class_t storage : 2;
+    uint8_t storage : 2; /* fs_storage_class_t */
     uint8_t rfu : 6; //FIXME: 'valid' field or invalid storage qualifier?
 } fs_file_stat_t;
 

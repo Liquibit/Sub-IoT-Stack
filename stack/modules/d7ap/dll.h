@@ -89,6 +89,11 @@ void dll_stop_foreground_scan();
 void dll_stop_background_scan();
 void dll_execute_scan_automation();
 
+/**
+ * @brief Whether no dialog uses the radio: the data link layer is idle or in scan automation
+ */
+bool dll_is_idle();
+
 uint8_t dll_assemble_packet_header(packet_t* packet, uint8_t* data_ptr);
 uint8_t dll_assemble_packet_header_bg(packet_t* packet, uint8_t* data_ptr);
 bool dll_disassemble_packet_header(packet_t* packet, uint8_t* data_idx);

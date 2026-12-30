@@ -22,6 +22,10 @@
  * \ingroup D7AP
  * @{
  * \brief D7AP engineering mode
+ *
+ * A mode with a duration gives the radio back to the scan automation when it ends. EM_PER_RX, and any mode with a timeout
+ * of 0 (or 255 for EM_PER_TX), has no end: the device does not answer over the air until EM_OFF restarts it, another mode
+ * with a duration ends, or an own dialog takes the radio.
  * \author   maarten.weyn@aloxy.io
  */
 

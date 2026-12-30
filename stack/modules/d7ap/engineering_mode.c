@@ -17,6 +17,9 @@
  * limitations under the License.
  */
 
+#include <stdio.h>
+#include <string.h>
+
 #include "engineering_mode.h"
 #include "MODULE_D7AP_defs.h"
 
@@ -27,6 +30,7 @@
 #include "packet.h"
 #include "crc.h"
 #include "packet_queue.h"
+#include "dll.h"
 
 #include "modem_interface.h"
 
@@ -76,12 +80,15 @@ static void stop_mode();
 
 static void cont_tx_done_callback(packet_t* packet) { 
   phy_switch_to_sleep_mode();
+  if(active_mode == EM_CONTINUOUS_TX)
+    dll_execute_scan_automation(); // the end of the mode: nothing else starts the reception again
 }
 
 static void packet_transmitted_callback(packet_t* packet) {
   DPRINT("packet %i transmitted", per_packet_counter);
   if(per_packet_counter >= per_packet_limit && per_packet_limit != 25500) { //timeout of 255 = unlimited
     DPRINT("PER test done");
+    dll_execute_scan_automation();
     return;
   }
 
@@ -89,21 +96,26 @@ static void packet_transmitted_callback(packet_t* packet) {
 }
 
 static void packet_received_em(packet_t* packet) {
-  uint16_t crc = __builtin_bswap16(crc_calculate(packet->hw_radio_packet.data, packet->hw_radio_packet.length - 2));
-  if(memcmp(&crc, packet->hw_radio_packet.data + packet->hw_radio_packet.length - 2, 2) != 0)
+  uint16_t crc = 0;
+  bool has_crc = packet->hw_radio_packet.length >= PACKET_METADATA_SIZE;
+  if(has_crc)
+      crc = __builtin_bswap16(crc_calculate(packet->hw_radio_packet.data, packet->hw_radio_packet.length - 2));
+
+  if(!has_crc || memcmp(&crc, packet->hw_radio_packet.data + packet->hw_radio_packet.length - 2, 2) != 0)
   {
       per_missed_packets_counter++;
       DPRINT("##fault##");
   }
+  else if(packet->hw_radio_packet.length != PACKET_SIZE)
+  {
+      DPRINT("not a PER packet"); // a frame of another device
+  }
   else
   {
       uint16_t msg_counter = 0;
-      uint16_t data_len = packet->hw_radio_packet.length - sizeof(msg_counter) - 2;
 
-      uint8_t rx_data[FILL_DATA_SIZE+1];
       memcpy(&msg_counter, packet->hw_radio_packet.data + 1, sizeof(msg_counter));
-      memcpy(rx_data, packet->hw_radio_packet.data + 1 + sizeof(msg_counter), data_len);
-      
+
       if((per_start_index == 65535) || (msg_counter == 1)) {
           per_start_index = msg_counter - 1;
 
@@ -130,13 +142,15 @@ static void packet_received_em(packet_t* packet) {
       }
 
       double per = 0;
-      assert((msg_counter - per_start_index) != 0); 
-      if(msg_counter > 0)
+      if(msg_counter > per_start_index) // not when an earlier packet comes again
           per = 100.0 - ((double)per_received_packets_counter / (double)(msg_counter - per_start_index)) * 100.0;
       
       if(msg_counter % 5 == 0) {
         char to_uart_uint[40];
-        sprintf(to_uart_uint, "PER %i%%. Counter %i, rssi %idBm      ", (int)per, msg_counter, packet->hw_radio_packet.rx_meta.rssi);
+        int len = snprintf(to_uart_uint, sizeof(to_uart_uint), "PER %i%%. Counter %i, rssi %idBm", (int)per, msg_counter, packet->hw_radio_packet.rx_meta.rssi);
+        // pad with spaces, to overwrite the previous message on a terminal
+        if (len >= 0 && len < (int)sizeof(to_uart_uint))
+            memset(&to_uart_uint[len], ' ', sizeof(to_uart_uint) - len);
         modem_interface_transfer_bytes((uint8_t*)to_uart_uint, 40, 0x04); //SERIAL_MESSAGE_TYPE_LOGGING
         DPRINT("PER = %i%%\n counter <%i>, rssi <%idBm>, length <%i>, timestamp <%lu>\n", (int)per, msg_counter, packet->hw_radio_packet.rx_meta.rssi, packet->hw_radio_packet.length + 1, packet->hw_radio_packet.rx_meta.timestamp);
       }
@@ -145,6 +159,12 @@ static void packet_received_em(packet_t* packet) {
 }
 
 static void start_mode() {
+  // Taking the radio from a dialog would hide the end of its transmission, for which the stack waits
+  if(active_mode != EM_OFF && !dll_is_idle()) {
+    timer_post_task_delay(&start_mode, PER_PACKET_DELAY);
+    return;
+  }
+
   switch (active_mode)
   {
     case EM_OFF:
@@ -158,14 +178,18 @@ static void start_mode() {
         timer_post_task_delay(&start_mode, 1200);
 
         phy_continuous_tx(&tx_cfg, 1, &cont_tx_done_callback);
-      }
+      } else
+        dll_execute_scan_automation();
       break;
     case EM_PER_RX:
-      phy_start_rx(&(rx_cfg.channel_id), rx_cfg.syncword_class, &packet_received_em);
+      if(phy_start_rx(&(rx_cfg.channel_id), rx_cfg.syncword_class, &packet_received_em) != SUCCESS)
+        dll_execute_scan_automation();
       break;
     case EM_PER_TX:
       DPRINT("transmitting packet");
 
+      if(per_packet_counter == 0)
+        hw_radio_set_idle(); // stop the scan
       per_packet_counter++;
       per_data[0] = sizeof(per_packet_counter) + FILL_DATA_SIZE + sizeof(uint16_t); /* CRC is an uint16_t */
       memcpy(per_data + 1, &per_packet_counter, sizeof(per_packet_counter));
@@ -175,7 +199,8 @@ static void start_mode() {
       memcpy(per_data + 1 + sizeof(per_packet_counter) + FILL_DATA_SIZE, &crc, 2);
       memcpy(&per_packet.hw_radio_packet.data, per_data, sizeof(per_data));
       per_packet.hw_radio_packet.length = per_data[0] + 1;
-      error_t e = phy_send_packet(&per_packet.hw_radio_packet, &tx_cfg, &packet_transmitted_callback);
+      if(phy_send_packet(&per_packet.hw_radio_packet, &tx_cfg, &packet_transmitted_callback) != SUCCESS)
+        packet_transmitted_callback(NULL); // counts as a lost packet
       break;
     case EM_CONTINUOUS_STANDBY:
       phy_switch_to_standby_mode();
@@ -190,7 +215,7 @@ static void stop_mode() {
       stop = true;
       break;
     case EM_CONTINUOUS_STANDBY:
-      phy_switch_to_sleep_mode();
+      dll_execute_scan_automation();
       break;
     default:
       log_print_error_string("we can't 'stop' mode %i", active_mode);
@@ -264,7 +289,6 @@ static void em_file_change_callback(uint8_t file_id) {
         tx_cfg.channel_id = em_command->channel_id;
         tx_cfg.eirp = em_command->eirp;
         per_packet_limit = timeout_em * 100;
-        hw_radio_set_idle();
         timer_post_task_delay(&start_mode, 500);
         break;
       case EM_CONTINUOUS_STANDBY:
@@ -294,6 +318,12 @@ error_t engineering_mode_init()
 error_t engineering_mode_stop()
 {
   d7ap_fs_unregister_file_modified_callback(D7A_FILE_ENGINEERING_MODE_FILE_ID);
+
+  // the radio is no longer ours
+  timer_cancel_task(&start_mode);
+  sched_cancel_task(&start_mode);
+  timer_cancel_task(&stop_mode);
+  sched_cancel_task(&stop_mode);
 
   return SUCCESS;
 }

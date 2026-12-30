@@ -1,0 +1,45 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	chosen {
+		zephyr,sub-iot-storage-partition = &storage_partition;
+	};
+};
+
+/*
+ * The sample uses nothing on the switched 3.3 V and 5 V rails: leave them off,
+ * and keep the pins that lead to the parts on the 3.3 V rail from feeding it.
+ */
+
+&pwr_3v3 {
+	/delete-property/ regulator-boot-on;
+};
+
+&pwr_5v {
+	/delete-property/ regulator-boot-on;
+};
+
+/* Its TX pin, high when idle, drives the RS-485 transceiver */
+&usart2 {
+	status = "disabled";
+};
+
+/* PA15 (I2C2 SDA) and PB4 (RS-485 enable) are JTAG pins with a pull-up after reset */
+&gpioa {
+	i2c2-sda-hog {
+		gpio-hog;
+		gpios = <15 GPIO_PULL_DOWN>;
+		input;
+	};
+};
+
+&gpiob {
+	rs485-enable-hog {
+		gpio-hog;
+		gpios = <4 GPIO_PULL_DOWN>;
+		input;
+	};
+};

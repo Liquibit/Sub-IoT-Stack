@@ -65,6 +65,15 @@ static timer_tick_t NGDEF(_fg_scan_timeout_ticks);
 
 #if defined(MODULE_D7AP_NLS_ENABLED)
 static dae_nwl_security_t NGDEF(_security_state);
+
+/*
+ * A frame counter may never be used twice, also not after a reset. Writing the file for each frame
+ * would wear out the storage and take time in the middle of a dialog, so the file is this many
+ * frames ahead: it holds the first counter which may not be used before it is written again. A node which sends every
+ * 20 seconds then writes it about once per day. Each restart skips the rest: the counter is enough for a million of them.
+ */
+#define FRAME_COUNTER_RESERVED 4096
+static uint32_t frame_counter_stored;
 #define security_state NG(_security_state)
 
 static dae_nwl_ssr_t NGDEF(_node_security_state);
@@ -98,7 +107,13 @@ static inline uint8_t get_auth_len(uint8_t nls_method)
         return 4;
     default:
         assert(false);
+        return 0;
     }
+}
+
+uint8_t d7anp_auth_len(packet_t* packet)
+{
+    return packet->d7anp_ctrl.nls_method ? get_auth_len(packet->d7anp_ctrl.nls_method) : 0;
 }
 #endif
 
@@ -135,13 +150,13 @@ static void foreground_scan_expired(void *arg)
 {
     (void)arg;
 
-    // the FG scan expiration may also happen while Tx is busy (d7anp_state = D7ANP_STATE_TRANSMIT) // TODO validate
-    assert(d7anp_state == D7ANP_STATE_FOREGROUND_SCAN || d7anp_state == D7ANP_STATE_TRANSMIT);
+    // the scan ended already, or a transmission interrupted it
+    if (d7anp_state != D7ANP_STATE_FOREGROUND_SCAN)
+        return;
+
     DPRINT("Foreground scan expired @%i", timer_get_counter_value());
 
-    if (d7anp_state == D7ANP_STATE_FOREGROUND_SCAN) // when in D7ANP_STATE_TRANSMIT d7anp_signal_packet_transmitted() will switch state
-      switch_state(D7ANP_STATE_IDLE);
-
+    switch_state(D7ANP_STATE_IDLE);
     dll_stop_foreground_scan();
     fg_scan_timeout_ticks = 0;
     d7atp_signal_foreground_scan_expired();
@@ -154,6 +169,9 @@ static void schedule_foreground_scan_expired_timer()
     // since this FG scan is started directly from the ISR (transmitted callback), I don't expect a significative delta between now and the transmission time
 
     DPRINT("starting foreground scan expiration timer (%i ticks, now %i)", fg_scan_timeout_ticks, timer_get_counter_value());
+    // the expiration of the previous scan may already be posted, it must not end this one
+    timer_cancel_event(&d7anp_fg_scan_expired_timer);
+
     d7anp_fg_scan_expired_timer.next_event = fg_scan_timeout_ticks;
     error_t rtc = timer_add_event(&d7anp_fg_scan_expired_timer);
     assert(rtc == SUCCESS);
@@ -172,6 +190,11 @@ void d7anp_start_foreground_scan()
         switch_state(D7ANP_STATE_FOREGROUND_SCAN);
         dll_start_foreground_scan();
     }
+}
+
+bool d7anp_is_foreground_scanning()
+{
+    return d7anp_state == D7ANP_STATE_FOREGROUND_SCAN;
 }
 
 void d7anp_set_foreground_scan_timeout(timer_tick_t timeout)
@@ -205,6 +228,11 @@ void start_foreground_scan_after_D7AAdvP(void *arg)
     (void)arg;
 
     DPRINT("start_foreground_scan_after_D7AAdvP");
+
+    // an own request or dialog started meanwhile, the announced frame cannot be received
+    if (d7anp_state != D7ANP_STATE_IDLE)
+        return;
+
     fg_scan_timeout_ticks = FG_SCAN_TIMEOUT;
     d7anp_start_foreground_scan();
 }
@@ -258,7 +286,12 @@ void d7anp_init()
     set_key(D7A_FILE_NWL_SECURITY_KEY);
 
     /* Read the NWL security parameters */
-    d7ap_fs_read_nwl_security(&security_state);
+    dae_nwl_security_t stored = security_state;
+    d7ap_fs_read_nwl_security(&stored);
+    // when only the interface was restarted, go on with the counter in use: the one of the file is far ahead
+    if (stored.key_counter != security_state.key_counter || stored.frame_counter != frame_counter_stored)
+        security_state = stored;
+    frame_counter_stored = stored.frame_counter;
     DPRINT("Initial Key counter %d", security_state.key_counter);
     DPRINT("Initial Frame counter %ld", security_state.frame_counter);
     /* Read the NWL security state of the successfully decrypted and authenticated devices */
@@ -317,12 +350,25 @@ security:
         packet->d7anp_security.key_counter = security_state.key_counter;
         DPRINT("Frame counter %ld", packet->d7anp_security.frame_counter);
 
-        // Update the frame counter in the D7A file
-        d7ap_fs_write_nwl_security(&security_state);
+        if (packet->d7anp_security.frame_counter >= frame_counter_stored)
+        {
+            dae_nwl_security_t stored = security_state;
+
+            stored.frame_counter = packet->d7anp_security.frame_counter < (uint32_t)~0 - FRAME_COUNTER_RESERVED ?
+                packet->d7anp_security.frame_counter + FRAME_COUNTER_RESERVED : (uint32_t)~0;
+            if (d7ap_fs_write_nwl_security(&stored) == 0)
+                frame_counter_stored = stored.frame_counter;
+            else
+                log_print_error_string("Frame counter not stored");
+        }
     }
 #else
     assert(packet->d7anp_ctrl.nls_method == AES_NONE); // when encryption is requested the MODULE_D7AP_NLS_ENABLED cmake option should be set
 #endif
+
+    // The end of a scan must not end the transaction this frame belongs to. After the transmission a new period starts, or
+    // the dialog ends.
+    timer_cancel_event(&d7anp_fg_scan_expired_timer);
 
     switch_state(D7ANP_STATE_TRANSMIT);
     dll_tx_frame(packet);
@@ -473,7 +519,7 @@ bool d7anp_unsecure_payload(packet_t *packet, uint8_t index)
     uint8_t auth[AES_BLOCK_SIZE];
     uint8_t auth_len;
     uint32_t payload_len;
-    uint8_t *tag;
+    uint8_t *tag = NULL;
     uint8_t add[AES_BLOCK_SIZE];
     uint8_t add_len = 0;
 
@@ -482,6 +528,10 @@ bool d7anp_unsecure_payload(packet_t *packet, uint8_t index)
     //this said payload_len = packet->hw_radio_packet.length + 1 - index - CRC_SIZE; but I don't know why we would add 1 and it seems to only work without it.
     payload_len = packet->hw_radio_packet.length - index - CRC_SIZE; // exclude the headers CRC bytes // TODO exclude footers
     auth_len = get_auth_len(nls_method); // the authentication length is given in bytes
+
+    // the frame may be too short to hold the authentication tag
+    if (packet->hw_radio_packet.length < index + CRC_SIZE + auth_len)
+        return false;
 
     /* remove the authentication tag from the payload length if relevant */
     payload_len -= auth_len;
@@ -667,12 +717,20 @@ bool d7anp_disassemble_packet_header(packet_t* packet, uint8_t *data_idx)
         }
     }
 
-    // TODO hopping
+    // TODO hopping not yet supported
+    if (packet->d7anp_ctrl.hop_enabled)
+        return false;
 
-#if defined(MODULE_D7AP_NLS_ENABLED)
+#if !defined(MODULE_D7AP_NLS_ENABLED)
+    if (packet->d7anp_ctrl.nls_method != AES_NONE)
+        return false;
+#else
+    if (packet->d7anp_ctrl.nls_method > AES_CCM_32)
+        return false;
+
     if (packet->d7anp_ctrl.nls_method)
     {
-        dae_nwl_trusted_node_t *node;
+        dae_nwl_trusted_node_t *node = NULL;
         uint8_t nls_method = packet->d7anp_ctrl.nls_method;
         bool create_node = false;
         bool prevent_replay_attack = false;
@@ -714,10 +772,7 @@ bool d7anp_disassemble_packet_header(packet_t* packet, uint8_t *data_idx)
                 return false;
             }
 
-            // update the node
-            if (node)
-                node->frame_counter = packet->d7anp_security.frame_counter;
-            else
+            if (!node)
             {
                 if (ID_TYPE_IS_BROADCAST(packet->dll_header.control_target_id_type) &&
                      !(node_security_state.filter_mode & ALLOW_NEW_SSR_ENTRY_IN_BCAST))
@@ -733,13 +788,20 @@ bool d7anp_disassemble_packet_header(packet_t* packet, uint8_t *data_idx)
         if (!d7anp_unsecure_payload(packet, *data_idx))
             return false;
 
-        if (create_node)
-             add_trusted_node(packet->origin_access_id, packet->d7anp_security.frame_counter,
-                              packet->d7anp_security.key_counter);
+        if (prevent_replay_attack)
+        {
+            // only now the frame is known to come from this node
+            if (create_node)
+                 node = add_trusted_node(packet->origin_access_id, packet->d7anp_security.frame_counter,
+                                         packet->d7anp_security.key_counter);
+            else
+                 node->frame_counter = packet->d7anp_security.frame_counter;
+
+            if (node)
+                latest_node = node;
+        }
     }
 #endif
-
-    assert(!packet->d7anp_ctrl.hop_enabled); // TODO hopping not yet supported
 
     return true;
 }

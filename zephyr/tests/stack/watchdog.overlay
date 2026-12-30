@@ -1,0 +1,17 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Watchdog provided by the test, see src/test_watchdog.c */
+
+/ {
+	aliases {
+		watchdog0 = &test_wdt;
+	};
+
+	test_wdt: test-watchdog {
+		compatible = "vnd,watchdog";
+		status = "okay";
+	};
+};

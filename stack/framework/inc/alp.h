@@ -39,6 +39,7 @@
 #include "dae.h"
 
 #include "fifo.h"
+#include "timer.h"
 
 #include "modules_defs.h"
 
@@ -160,7 +161,7 @@ typedef struct {
     union {
         uint8_t raw;
         struct {
-            alp_operation_t operation : 6;
+            uint8_t operation : 6; /* alp_operation_t */
             bool b6 : 1;
             bool b7 : 1;
         };
@@ -173,7 +174,7 @@ typedef struct {
     union {
         uint8_t raw;
         struct {
-            alp_operation_t operation : 6;
+            uint8_t operation : 6; /* alp_operation_t */
             bool response_requested : 1;
             bool group : 1;
         };
@@ -186,7 +187,7 @@ typedef struct {
     union {
         uint8_t raw;
         struct {
-            alp_operation_t operation : 6;
+            uint8_t operation : 6; /* alp_operation_t */
             bool _rfu : 1;
             bool respond_when_completed : 1;
         };
@@ -199,7 +200,7 @@ typedef struct {
     union {
         uint8_t raw;
         struct {
-            alp_operation_t operation : 6;
+            uint8_t operation : 6; /* alp_operation_t */
             bool error : 1;
             bool _rfu : 1;
         };
@@ -258,7 +259,7 @@ typedef struct __attribute__((packed)) {
         struct {
             uint8_t param : 4;
             bool mask : 1;
-            alp_query_code_type_t type : 3;
+            uint8_t type : 3; /* alp_query_code_type_t */
         };
     } code;
     uint32_t compare_operand_length;
@@ -310,8 +311,15 @@ typedef struct {
 } alp_interface_t;
 
 // TODO internal struct, only expose opaque struct to users?
-typedef struct {
+typedef struct alp_command {
     bool is_active;
+    bool is_queued; // waiting to be processed
+    bool is_forward_completed; // the interface is done with this command, only the result has to be reported
+    bool is_waiting_for_tag; // forwarded over an interface without transactions, which may never answer
+    bool is_serial_copy; // processed already, this copy for the serial host waits until there is room for it
+    bool has_request; // this is a response to `request`, which is NULL when that command is freed already
+    struct alp_command* request;
+    timer_tick_t forward_time;
     bool is_response;
     bool respond_when_completed;
     bool is_response_completed;
@@ -323,7 +331,7 @@ typedef struct {
     uint8_t tag_id;
     alp_interface_status_t origin_itf_status;
     alp_itf_id_t origin_itf_id; // TODO can be removed, itf id stored in origin_itf_status
-#ifdef MODULE_D7AP // TODO add separate flag to disable D7AActP?
+#if defined(MODULE_D7AP) || defined(MODULE_LORAWAN) // TODO add separate flag to disable D7AActP?
     bool use_d7aactp;
     alp_interface_config_t d7aactp_interface_config;
 #endif
@@ -332,6 +340,12 @@ typedef struct {
 } alp_command_t;
 
 int alp_get_expected_response_length(alp_command_t* command);
+
+/*!
+ * \brief Finds the tag of a command which cannot be processed, as far as it can be parsed
+ * \return true when the command requests a response with this tag
+ */
+bool alp_find_tag_request(uint8_t* alp_command, uint8_t length, uint8_t* tag_id);
 
 alp_status_codes_t alp_register_interface(alp_interface_t* itf);
 bool alp_append_tag_request_action(alp_command_t* command, uint8_t tag_id, bool eop);

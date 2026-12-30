@@ -1,0 +1,528 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+# SPDX-License-Identifier: Apache-2.0
+
+menuconfig SUB_IOT
+	bool "Sub-IoT DASH7 Alliance Protocol stack"
+	depends on !SMP
+	select HWINFO
+	select REBOOT
+	select CRC
+	select ENTROPY_GENERATOR
+	help
+	  Enable the Sub-IoT stack: an implementation of the DASH7 Alliance
+	  Protocol (D7A) with the Application Layer Protocol (ALP)
+	  and the D7A file system. The tasks and timers of the stack run on a
+	  dedicated work queue.
+
+if SUB_IOT
+
+DT_CHOSEN_SUB_IOT_EEPROM := zephyr,sub-iot-eeprom
+DT_CHOSEN_SUB_IOT_STORAGE_PARTITION := zephyr,sub-iot-storage-partition
+DT_CHOSEN_SUB_IOT_UART := zephyr,sub-iot-uart
+
+config SUB_IOT_WORKQ_STACK_SIZE
+	int "Stack size of the Sub-IoT work queue"
+	default 4096 if 64BIT
+	default 2560 if SUB_IOT_FS_STORAGE_NVS
+	default 1536
+	help
+	  Stack size of the work queue running the Sub-IoT stack. All stack
+	  tasks, timer events and the application bootstrap code run on this
+	  stack. The gateway sample used at most 896 bytes of it on an
+	  STM32L072 (Cortex-M0+), while sending and receiving DASH7
+	  requests and responses without network layer security.
+
+config SUB_IOT_WORKQ_PRIORITY
+	int "Priority of the Sub-IoT work queue"
+	default 0
+	help
+	  Priority of the work queue thread running the Sub-IoT stack. Keep it
+	  below the priority of the system work queue (a higher number), where
+	  the LoRa driver handles the radio interrupts: the driver can then
+	  fill and empty the radio FIFO while a stack task runs, which may take
+	  longer than the FIFO lasts at the high data rate. The default is the
+	  highest preemptible priority, so the stack still runs before the
+	  application threads.
+
+config APP_LINK_WITH_SUB_IOT
+	bool "Link 'app' with Sub-IoT"
+	default y
+	help
+	  Add the Sub-IoT header files to the 'app' include path. Other
+	  libraries using the Sub-IoT API link with the SUB_IOT interface
+	  library. It may be disabled if the generic names of the Sub-IoT
+	  header files, such as timer.h, conflict with headers of 'app'.
+
+config SUB_IOT_SCHEDULER_MAX_TASKS
+	int "Maximum number of scheduler tasks"
+	default 32 if SUB_IOT_D7AP
+	default 20
+	range 1 254
+	help
+	  Maximum number of tasks that can be registered with the Sub-IoT
+	  task scheduler, by the stack and the application. Each task can
+	  also have a pending timer event, and takes 28 bytes. The stack
+	  registers up to 19 tasks with the D7AP layer and the serial
+	  modem interface.
+
+config SUB_IOT_APP_NAME
+	string "Application name"
+	default "zephyr"
+	help
+	  Application name reported in the D7A firmware version file. Only
+	  the first six characters are stored.
+
+config SUB_IOT_ASSERT_REBOOT
+	bool "Reboot on assertion failure"
+	default y if !ZTEST
+	help
+	  Reboot the system when an assertion of the stack fails, or when its
+	  radio or its file system storage fails, after logging the reason. A
+	  radio that stays broken does so once per hour at most. When
+	  disabled, these errors are a kernel panic, which halts the system
+	  unless CONFIG_RESET_ON_FATAL_ERROR is enabled or a watchdog runs:
+	  only useful to debug. The other fatal errors, such as a CPU fault,
+	  are always a kernel matter: enable CONFIG_RESET_ON_FATAL_ERROR in
+	  devices that must recover from them.
+
+config SUB_IOT_CLEAR_RESET_CAUSE
+	bool "Clear the reset cause at start-up"
+	default y
+	help
+	  Clear the hardware reset cause with hwinfo_clear_reset_cause() once
+	  the stack has read it for the reboot reason, so that the next
+	  boot reports its own cause only. Disable it when the application
+	  reads or clears the reset cause itself.
+
+config SUB_IOT_WATCHDOG
+	bool "Watchdog support"
+	depends on WATCHDOG
+	depends on $(dt_alias_enabled,watchdog0)
+	default y
+	help
+	  Start the hardware watchdog with alias watchdog0 at boot. It is fed
+	  as long as both the stack work queue and the system work queue, on
+	  which the LoRa driver handles the radio, run: it resets the system
+	  when a task blocks one of them.
+
+if SUB_IOT_WATCHDOG
+
+config SUB_IOT_WATCHDOG_TIMEOUT
+	int "Watchdog timeout in seconds"
+	default 20
+	range 2 26 if IWDG_STM32
+	range 2 255
+	help
+	  Watchdog window. The watchdog is fed twice per timeout period. The
+	  independent watchdog of an STM32 lasts 26 s at most, with the
+	  fastest low speed oscillator.
+
+endif # SUB_IOT_WATCHDOG
+
+menu "File system"
+
+config SUB_IOT_FS_FILE_COUNT
+	int "Number of files"
+	default 71
+	range 64 256
+	help
+	  Number of file entries in the D7A file system, including the
+	  system files.
+
+config SUB_IOT_FS_USER_FILE_COUNT
+	int "Number of user files"
+	default 10
+	range 0 192
+	help
+	  Number of file entries reserved for the files created by the
+	  application.
+
+config SUB_IOT_FS_PERMANENT_STORAGE_SIZE
+	int "Permanent storage size"
+	default 2600
+	help
+	  Number of bytes reserved for permanent files, including the system
+	  files.
+
+config SUB_IOT_FS_VOLATILE_STORAGE_SIZE
+	int "Volatile storage size"
+	default 57
+	help
+	  Number of bytes reserved for volatile files.
+
+config SUB_IOT_FS_TRUSTED_NODE_TABLE_SIZE
+	int "Trusted node table size"
+	default 16
+	range 0 255
+	help
+	  Maximum number of trusted node entries used to store the network
+	  layer security state.
+
+config SUB_IOT_FS_FILE_SIZE_MAX
+	int "Maximum file operation size"
+	default 77
+	help
+	  Size of the buffer used for file operations.
+
+config SUB_IOT_FS_DISABLE_PERMISSIONS
+	bool "Disable file permission checks"
+	help
+	  Disable the access permission checks of the file system. For
+	  testing only.
+
+choice SUB_IOT_FS_STORAGE
+	prompt "Permanent storage back end"
+	default SUB_IOT_FS_STORAGE_EEPROM if $(dt_chosen_enabled,$(DT_CHOSEN_SUB_IOT_EEPROM))
+	default SUB_IOT_FS_STORAGE_NVS \
+		if $(dt_chosen_enabled,$(DT_CHOSEN_SUB_IOT_STORAGE_PARTITION))
+	default SUB_IOT_FS_STORAGE_RAM
+
+config SUB_IOT_FS_STORAGE_EEPROM
+	bool "EEPROM"
+	depends on EEPROM
+	depends on $(dt_chosen_enabled,$(DT_CHOSEN_SUB_IOT_EEPROM))
+	help
+	  Store the file system metadata and the permanent files in the
+	  EEPROM selected by the zephyr,sub-iot-eeprom chosen node. The
+	  default system files are written to it when it holds no valid file
+	  system or one created from different default files.
+
+config SUB_IOT_FS_STORAGE_NVS
+	bool "Flash (NVS)"
+	depends on NVS
+	depends on $(dt_chosen_enabled,$(DT_CHOSEN_SUB_IOT_STORAGE_PARTITION))
+	select NVS_DATA_CRC
+	imply NVS_LOOKUP_CACHE
+	help
+	  Keep the file system metadata and the permanent files in RAM, and
+	  store each change of them in the flash partition selected by the
+	  zephyr,sub-iot-storage-partition chosen node, with Non-Volatile
+	  Storage (NVS). The partition is for the file system only. The default
+	  system files are used when it holds no file system or one created
+	  from different default files. The lookup cache of NVS takes 512 bytes
+	  of RAM by default. Without it, a write that starts a new flash sector
+	  takes much longer.
+
+config SUB_IOT_FS_STORAGE_RAM
+	bool "RAM"
+	help
+	  Keep the permanent files in RAM. Their content is lost at reset.
+
+endchoice
+
+config SUB_IOT_FS_EEPROM_OFFSET
+	int "Offset of the file system in the EEPROM"
+	depends on SUB_IOT_FS_STORAGE_EEPROM
+	default 0
+	help
+	  Offset of the file system in the EEPROM, so the beginning of the
+	  EEPROM can be used for other data. The last 8 bytes of the EEPROM
+	  identify the default files the file system was created from, and
+	  its offset.
+
+endmenu
+
+menuconfig SUB_IOT_D7AP
+	bool "DASH7 Alliance Protocol interface"
+	default y
+	depends on !LORAWAN
+	depends on LORA_HAS_GFSK_PACKET_LEN_CB
+	depends on LORA_HAS_GFSK_STREAM
+	depends on LORA_HAS_RSSI
+	depends on $(dt_alias_enabled,lora0)
+	select LORA_GFSK
+	help
+	  DASH7 Alliance Protocol (D7A) stack and ALP interface. The DASH7
+	  frames are sent and received in GFSK mode by the LoRa driver of the
+	  radio with alias lora0, which must support variable length frames
+	  with a length callback, streamed frames and RSSI measurements. It
+	  cannot be enabled together with LoRaWAN: both use the radio, and the
+	  LoRaWAN API cannot stop a join or an uplink in progress when
+	  switching to DASH7.
+
+if SUB_IOT_D7AP
+
+config SUB_IOT_D7AP_MAX_CLIENT_COUNT
+	int "Maximum number of D7AP clients"
+	default 2
+	help
+	  Maximum number of clients of the D7AP layer, such as the ALP layer.
+
+config SUB_IOT_D7AP_MAX_SESSION_COUNT
+	int "Maximum number of D7AP sessions"
+	default 2
+	help
+	  Maximum number of D7AP sessions in progress at the same time.
+
+config SUB_IOT_D7AP_PACKET_QUEUE_SIZE
+	int "Packet queue size"
+	default 3
+	help
+	  Maximum number of packets the stack can use concurrently.
+
+config SUB_IOT_D7AP_FIFO_COMMAND_BUFFER_SIZE
+	int "Session FIFO command buffer size"
+	default 200
+	help
+	  Size of the buffer holding the requests of a session FIFO.
+
+config SUB_IOT_D7AP_FIFO_MAX_REQUESTS_COUNT
+	int "Maximum number of requests per session FIFO"
+	default 2
+	help
+	  Maximum number of requests queued in a session FIFO.
+
+config SUB_IOT_D7AP_FG_SCAN_STARTUP_MS
+	int "Start-up time of a foreground scan, in ms"
+	range 0 100
+	default 2
+	help
+	  Time from the start of a foreground scan until the radio receives,
+	  not counting the start-up time of the radio's TCXO, which comes from
+	  the devicetree. A scan for a frame that background frames announce
+	  starts this much earlier, the TCXO start-up time included, and an
+	  advertising flood lasts this much longer, without it. The default
+	  gives the 3 timer ticks of the Sub-IoT stack. A TCXO start-up time
+	  of 5 ms makes scans start 8 ticks early. The time to cover depends
+	  on the radio, its driver and its bus: it is about 1 ms on an
+	  STM32L072 at 32 MHz with an SX1276 on an 8 MHz SPI bus.
+
+config SUB_IOT_D7AP_TX_POWER_MAX
+	int "Highest transmit power, in dBm"
+	range -5 20
+	default 20
+	help
+	  The physical layer transmits at the EIRP an access profile asks for,
+	  less the antenna gain of the factory settings, up to this power. Set
+	  it to what the radio, its power amplifier output and the antenna of
+	  the board allow. The platforms of the Sub-IoT stack go up to 20 dBm
+	  with the PA_BOOST output of an SX127x, and up to 15 dBm with its RFO
+	  output, as on the B-L072Z-LRWAN1.
+
+config SUB_IOT_D7AP_NLS
+	bool "Network layer security"
+	default y
+	help
+	  Support AES-CTR, AES-CBC-MAC and AES-CCM network layer security.
+	  AES-CTR has no integrity check: a frame encrypted with another key
+	  can be accepted as garbage.
+
+config SUB_IOT_D7AP_ENGINEERING_MODE
+	bool "Engineering mode"
+	depends on SUB_IOT_MODEM_INTERFACE
+	default y
+	help
+	  Support the D7A engineering mode file, used for continuous TX and
+	  packet error rate tests.
+
+endif # SUB_IOT_D7AP
+
+menuconfig SUB_IOT_LORAWAN
+	bool "LoRaWAN interface"
+	default y
+	depends on LORAWAN
+	imply LORAWAN_NATIVE_DUTY_CYCLE if LORAWAN_REGION_EU868
+	help
+	  ALP interface over the Zephyr LoRaWAN subsystem, using over-the-air
+	  activation. The device EUI is the UID file of the file system and
+	  the join EUI and application key are read from the LoRaWAN keys
+	  file (0x41). ALP commands are forwarded to it with the interface ID
+	  ALP_ITF_ID_LORAWAN_OTAA and downlinks are executed as ALP commands.
+
+if SUB_IOT_LORAWAN
+
+config SUB_IOT_LORAWAN_WORKQUEUE_STACK_SIZE
+	int "Work queue stack size"
+	default 2048
+	help
+	  Stack size of the work queue running the blocking LoRaWAN join and
+	  send requests.
+
+config SUB_IOT_LORAWAN_WORKQUEUE_PRIORITY
+	int "Work queue priority"
+	default 5
+	help
+	  Priority of the work queue running the blocking LoRaWAN join and
+	  send requests.
+
+config SUB_IOT_LORAWAN_JOIN_TRIALS
+	int "Join attempts"
+	default 48
+	range 1 255
+	help
+	  Number of join attempts before the join is reported as failed. The
+	  requests which the LoRaMac-node backend refuses because of the duty
+	  cycle count as attempts.
+
+config SUB_IOT_LORAWAN_JOIN_RETRY_INTERVAL
+	int "Join retry interval in seconds"
+	default 10
+	range 1 3600
+	help
+	  Delay between a failed join request and the next one. The native
+	  LoRaWAN backend delays the requests further when the duty cycle
+	  requires it, the LoRaMac-node backend refuses them, which counts as
+	  a failed attempt.
+
+config SUB_IOT_LORAWAN_CONF_MSG_TRIES
+	int "Transmissions of a confirmed message"
+	default 8
+	range 1 15
+	help
+	  Number of transmissions of a confirmed uplink before it is reported
+	  as not acknowledged.
+
+config SUB_IOT_LORAWAN_REJOIN_UPLINKS
+	int "Unacknowledged uplinks before joining again"
+	default 16
+	range 1 255
+	help
+	  Number of confirmed uplinks in a row without an acknowledgement after
+	  which the next uplink joins the network again. A network server which
+	  lost the session ignores all uplinks until then.
+
+config SUB_IOT_LORAWAN_REQUEST_TIMEOUT
+	int "Longest join or uplink request in minutes"
+	default 1500 if LORAWAN_REGION_EU868 || LORAWAN_REGION_EU433 || LORAWAN_REGION_RU864
+	default 60
+	range 5 10080
+	help
+	  The device restarts when a join or uplink request does not end
+	  within this time, as after a transmission of which the radio never
+	  reports the end: no other request would ever be sent. It must be
+	  longer than any wait for the duty cycle, which can be 24 hours for
+	  joins in the regions with one.
+
+config SUB_IOT_LORAWAN_MIN_DATARATE
+	int "Lowest data rate"
+	default 1 if LORAWAN_REGION_US915
+	default 3 if LORAWAN_REGION_AS923
+	default 0
+	range 0 15
+	help
+	  Lower data rates in the interface configuration are raised to this
+	  one. The defaults are those of the LoRaWAN stack of Sub-IoT: the
+	  lowest data rates of these regions only allow payloads too short for
+	  most ALP commands.
+
+endif # SUB_IOT_LORAWAN
+
+menu "Application Layer Protocol"
+
+config SUB_IOT_ALP_MAX_ACTIVE_COMMAND_COUNT
+	int "Maximum number of active ALP commands"
+	default 8
+	range 2 64
+	help
+	  ALP commands processed at the same time, each with its buffers. One
+	  is reserved to process the others. A command which is forwarded
+	  to an interface stays active until that interface completes it, and
+	  each response received in the meantime needs one as well: use at
+	  least 4 for a device which receives requests while it sends its own.
+
+config SUB_IOT_ALP_LOCK_KEY_FILES
+	bool "Lock the key files"
+	default y
+	help
+	  Make the root and user key files neither readable nor writable
+	  over ALP.
+
+config SUB_IOT_ALP_SERIAL_INTERFACE
+	bool "ALP serial interface"
+	depends on SUB_IOT_MODEM_INTERFACE
+	help
+	  Expose ALP over the serial modem interface, so a host can use the
+	  device as a DASH7 or LoRaWAN modem.
+
+endmenu
+
+config SUB_IOT_MODEM_INTERFACE
+	bool "Serial modem interface"
+	depends on $(dt_chosen_enabled,$(DT_CHOSEN_SUB_IOT_UART))
+	depends on SERIAL
+	depends on SERIAL_SUPPORT_INTERRUPT
+	select UART_INTERRUPT_DRIVEN
+	help
+	  Serial framing protocol used to exchange ALP commands and logging
+	  with a host, on the UART selected by the zephyr,sub-iot-uart chosen
+	  node. The system does not enter a low power state while the
+	  interface receives: the host can send at any time, and the first
+	  bytes would be lost while the system wakes.
+
+menuconfig SUB_IOT_LOG
+	bool "Stack logging"
+	depends on LOG
+	help
+	  Forward the stack log messages to the Zephyr logging subsystem.
+	  Select the layers to log below: their messages are logged at the
+	  info level of the sub_iot log module.
+
+if SUB_IOT_LOG
+
+config SUB_IOT_LOG_FWK
+	bool "Framework"
+	help
+	  Log the framework: scheduler, timers and other platform services.
+
+config SUB_IOT_LOG_FS
+	bool "File system"
+	help
+	  Log the D7A file system.
+
+config SUB_IOT_LOG_MODEM_INTERFACE
+	bool "Modem interface"
+	help
+	  Log the serial modem interface.
+
+config SUB_IOT_LOG_AES
+	bool "AES"
+	help
+	  Log the AES encryption of network layer security.
+
+config SUB_IOT_LOG_DLL
+	bool "Data link layer"
+	help
+	  Log the DASH7 data link layer.
+
+config SUB_IOT_LOG_NWL
+	bool "Network layer"
+	help
+	  Log the DASH7 network layer.
+
+config SUB_IOT_LOG_TRANS
+	bool "Transport layer"
+	help
+	  Log the DASH7 transport layer.
+
+config SUB_IOT_LOG_SESSION
+	bool "Session layer"
+	help
+	  Log the DASH7 session layer.
+
+config SUB_IOT_LOG_D7AP
+	bool "D7AP"
+	help
+	  Log the DASH7 stack interface.
+
+config SUB_IOT_LOG_PACKET
+	bool "Packet handling"
+	help
+	  Log the assembly and parsing of DASH7 packets.
+
+config SUB_IOT_LOG_EM
+	bool "Engineering mode"
+	help
+	  Log the engineering mode.
+
+config SUB_IOT_LOG_ALP
+	bool "ALP"
+	help
+	  Log the ALP layer.
+
+endif # SUB_IOT_LOG
+
+module = SUB_IOT
+module-str = Sub-IoT
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # SUB_IOT

@@ -53,7 +53,7 @@ void packet_init(packet_t* packet)
     memset(packet, 0x00, sizeof(packet_t));
 }
 
-void packet_assemble(packet_t* packet)
+bool packet_assemble(packet_t* packet)
 {
     uint8_t* data_ptr = packet->hw_radio_packet.data + 1; // skip length field for now, we fill this later
 
@@ -66,6 +66,13 @@ void packet_assemble(packet_t* packet)
 #endif
 
     data_ptr += d7atp_assemble_packet_header(packet, data_ptr);
+
+    uint16_t length = (data_ptr - packet->hw_radio_packet.data) + packet->payload_length + 2;
+#if defined(MODULE_D7AP_NLS_ENABLED)
+    length += d7anp_auth_len(packet);
+#endif
+    if (length > PACKET_MAX_SIZE)
+        return false;
 
     // add payload
     memcpy(data_ptr, packet->payload, packet->payload_length); data_ptr += packet->payload_length;
@@ -89,6 +96,7 @@ void packet_assemble(packet_t* packet)
         memcpy(data_ptr, &crc, 2);
     }
 
+    return true;
 }
 
 void packet_disassemble(packet_t* packet)
@@ -128,6 +136,11 @@ void packet_disassemble(packet_t* packet)
             goto cleanup;
 
         if(!d7atp_disassemble_packet_header(packet, &data_idx))
+            goto cleanup;
+
+        // the headers may run past the end of a corrupt frame, or leave more than a payload can hold
+        if (data_idx + 2 > packet->hw_radio_packet.length ||
+            packet->hw_radio_packet.length > data_idx + 2 + sizeof(packet->payload))
             goto cleanup;
 
         // extract payload

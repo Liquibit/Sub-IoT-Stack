@@ -39,6 +39,7 @@
 #include "alp_layer.h"
 #include "d7ap.h"
 #include "dae.h"
+#include "phy.h"
 
 #include "platform.h"
 
@@ -57,6 +58,10 @@
 #define CHANNEL_ID 100
 #define USE_PUSH7_CHANNEL_SETTINGS false
 #define NETWORK_TIMEOUT 10000
+// a gateway has up to 32 s to answer a LoRa broadcast, after the time to get the channel and to send the message
+#define NETWORK_TIMEOUT_LORA 60000
+// a restarted interface which does not complete this many transmissions either needs a reset
+#define NETWORK_TIMEOUTS_MAX 3
 
 
 static network_state_t network_state = NETWORK_MANAGER_IDLE;
@@ -65,6 +70,8 @@ static last_transmit_completed_callback transmit_completed_cb;
 static uint8_t acked_messages = 0;
 static uint8_t nacks_messages = 0;
 static uint8_t active_tag_id;
+// timeouts since a transmission completed, acknowledged or not
+static uint8_t network_timeouts = 0;
 
 
 static uint8_t key[]
@@ -100,12 +107,16 @@ static alp_interface_config_d7ap_t itf_config = (alp_interface_config_d7ap_t){
 
 static void network_timeout()
 {
-    // free all commands and let the upper layer know it failed
+    if (++network_timeouts >= NETWORK_TIMEOUTS_MAX) {
+        log_print_error_string("%i transmissions timed out, restarting", network_timeouts);
+        hw_reset();
+    }
+
+    // free all commands, restart the interface and let the upper layer know it failed. The stop and start actions of ALP
+    // would restart it through the interface control file: a reset between both leaves the interface stopped, for good
     alp_layer_free_commands();
-    alp_command_t* command = alp_layer_command_alloc(true, true);
-    alp_append_stop_itf_action(command);
-    alp_append_start_itf_action(command);
-    alp_layer_process(command);
+    alp_layer_restart_interface();
+    network_state = NETWORK_MANAGER_READY;
     if(transmit_completed_cb)
         transmit_completed_cb(false);
 }
@@ -121,6 +132,9 @@ static void on_alp_command_completed_cb(uint8_t tag_id, bool success)
     if(active_tag_id != tag_id)
         return;
     timer_cancel_task(&network_timeout);
+    network_timeouts = 0;
+    // the command is completed: also when there is no result, the next file can be sent
+    network_state = NETWORK_MANAGER_READY;
     if (success) {
         DPRINT("Command (%i) completed successfully", tag_id);
     } else {
@@ -145,6 +159,20 @@ static void on_alp_command_result_cb(alp_command_t* alp_command, alp_interface_s
 }
 
 /**
+ * @brief The longest time a transmission can take, for the channel class of the access profile it uses
+ */
+static timer_tick_t get_network_timeout()
+{
+    dae_access_profile_t access_profile;
+
+    if (d7ap_fs_read_access_class(itf_config.d7ap_session_config.addressee.access_specifier, &access_profile) == SUCCESS
+        && access_profile.channel_header.ch_class == PHY_CLASS_LORA)
+        return NETWORK_TIMEOUT_LORA;
+
+    return NETWORK_TIMEOUT;
+}
+
+/**
  * @brief Transmit a file over the configured network
  * @param file_id the id of the file we're trying to send
  * @param offset the offset inside the file we're trying to send
@@ -154,7 +182,6 @@ static void on_alp_command_result_cb(alp_command_t* alp_command, alp_interface_s
  */
 error_t transmit_file(uint8_t file_id, uint32_t offset, uint32_t length, uint8_t *data)
 {
-    bool ret;
     if(network_state != NETWORK_MANAGER_READY)
         return EBUSY;
     // Generate ALP command.
@@ -162,16 +189,20 @@ error_t transmit_file(uint8_t file_id, uint32_t offset, uint32_t length, uint8_t
     // This is an unsolicited message, where we push the sensor data to the gateway(s).
 
     // alloc command. This will be freed when the command completes
-    alp_command_t* command = alp_layer_command_alloc(true, true); 
-    // forward to the D7 interface
-    ret = alp_append_forward_action(command, (alp_interface_config_t*)&itf_config, sizeof(itf_config)); 
-    // add the return file data action
-    ret = alp_append_return_file_data_action(command, file_id, offset, length, data); 
+    alp_command_t* command = alp_layer_command_alloc(true, true);
+    if (command == NULL)
+        return ENOMEM;
+    // forward to the D7 interface and add the return file data action
+    if (!alp_append_forward_action(command, (alp_interface_config_t*)&itf_config, sizeof(itf_config))
+        || !alp_append_return_file_data_action(command, file_id, offset, length, data)) {
+        alp_layer_command_free(command);
+        return ESIZE;
+    }
     // and finally execute this
     active_tag_id = command->tag_id;
     alp_layer_process(command); 
     network_state = NETWORK_MANAGER_TRANSMITTING;
-    timer_post_task_delay(&network_timeout, NETWORK_TIMEOUT);
+    timer_post_task_delay(&network_timeout, get_network_timeout());
     return SUCCESS;
 }
 
@@ -192,6 +223,23 @@ network_state_t get_network_manager_state()
 }
 
 /**
+ * @brief Start the interface when it was stopped before the reset. It stays stopped then, which is meant for a modem, of
+ * which the host can start it again over the serial port. Nobody can reach a node to do so: it starts at every boot.
+ */
+static void start_stopped_interface()
+{
+    uint8_t action;
+    uint32_t length = sizeof(action);
+
+    if (d7ap_fs_read_file(USER_FILE_ALP_CTRL_FILE_ID, 0, &action, &length, ROOT_AUTH) != SUCCESS || action != ITF_STOP)
+        return;
+
+    // the ALP layer starts the interface when the file is written
+    action = ITF_START;
+    d7ap_fs_write_file(USER_FILE_ALP_CTRL_FILE_ID, 0, &action, sizeof(action), ROOT_AUTH);
+}
+
+/**
  * @brief Initializes the network configuration, also initializing the operating system itself
  * @param last_transmit_completed_cb a callback which is called when a file got transmitted with or without error
  */
@@ -201,7 +249,7 @@ void network_manager_init(last_transmit_completed_callback last_transmit_complet
     alp_init_args.alp_command_completed_cb = &on_alp_command_completed_cb;
     alp_init_args.alp_command_result_cb = &on_alp_command_result_cb;
     alp_layer_init(&alp_init_args, false);
-
+    start_stopped_interface();
 
     transmit_completed_cb = last_transmit_completed_cb;
     sched_register_task(&network_timeout);

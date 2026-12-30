@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 LiQuiBit
+# SPDX-License-Identifier: Apache-2.0
+
+description: Watchdog provided by the test
+
+compatible: "vnd,watchdog"
+
+include: base.yaml
