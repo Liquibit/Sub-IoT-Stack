@@ -66,11 +66,11 @@ static const struct emul *const radio_emul = EMUL_DT_GET(RADIO_NODE);
 #define LO_RATE_RSSI_WAIT_US (RADIO_IS_SX1262 ? 620 : 831)
 
 /*
- * SX127x preamble detector of the low rate class with the default factory settings: on, 3
- * bytes, 15 chip errors, as the Sub-IoT SX127x driver sets it
+ * SX127x preamble detector of the low rate class with the default factory settings: on, 2
+ * bytes, 10 chip errors, as the Sub-IoT SX127x driver sets it
  */
 #define REG_PREAMBLE_DETECT        0x1FU
-#define LO_RATE_PREAMBLE_DETECT    0xCFU
+#define LO_RATE_PREAMBLE_DETECT    0xAAU
 
 /*
  * What the driver sends for each LoRa configuration, also one that changes nothing: a command to an

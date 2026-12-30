@@ -173,6 +173,12 @@ detectors, receiver bandwidths and transmit gain offset come from the factory se
   writes them to its EEPROM before it starts the receiver, and misses the responses that start
   meanwhile. A responder which decodes a frame while it receives it, as this physical layer does,
   answers within that time.
+* The default factory settings detect 2 bytes of the preamble at low rate, with a tolerance of 10,
+  where existing devices running bare-metal Sub-IoT have 3 bytes and 15. Those keep the setting
+  stored in their EEPROM, also when their bare-metal firmware is updated. The setting only affects
+  how a device receives: nothing changes on the air, and devices with either setting work together.
+  With the new one, an SX1276 loses fewer answers. To set it on an existing device, write 2 to byte
+  40 of the factory settings file (0x01), and 10 to byte 43.
 * Every background frame announces its ETA as the first one of a Sub-IoT flood does, to the end of
   the scheduling period. The later frames of Sub-IoT announce a few ticks less, about 5 at low rate:
   receivers start their foreground scan that much earlier, which devices running Sub-IoT rely on
@@ -256,7 +262,7 @@ devices running bare-metal Sub-IoT are made, in the following ways:
   field of the ``DBGMCU_IDCODE`` register: 0x1001 for revision Z, 0x1003 for revision Y, or 0x1002
   according to older errata sheets.
 * The preamble detector has to be shorter than the sync word, so it detects 1 byte of the preamble,
-  where the default factory settings ask for 3 at low rate. It has no tolerance setting.
+  where the default factory settings ask for 2 at low rate. It has no tolerance setting.
 * The receiver filters are other ones: at low rate, the default factory settings select the one of
   23.4 kHz across both sidebands, where they select 20.8 kHz on the SX127x.
 
