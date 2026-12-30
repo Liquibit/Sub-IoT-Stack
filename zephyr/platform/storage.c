@@ -24,6 +24,7 @@
 #include <zephyr/kvss/nvs.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/storage/flash_map.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/crc.h>
 
 #include "blockdevice_ram.h"
@@ -163,62 +164,6 @@ static error_t eeprom_bd_read(blockdevice_t *bd, uint8_t *data, uint32_t addr, u
 	return SUCCESS;
 }
 
-static error_t eeprom_bd_program(blockdevice_t *bd, const uint8_t *data, uint32_t addr,
-				 uint32_t size)
-{
-	uint32_t stats_addr;
-
-	if ((addr > bd->size) || (size > (bd->size - addr))) {
-		return -ESIZE;
-	}
-
-	if (is_dll_stats(bd, addr, size)) {
-		memcpy(dll_stats, data, sizeof(dll_stats));
-		dll_stats_valid = true;
-		return SUCCESS;
-	}
-
-	if (!eeprom_usable ||
-	    (eeprom_write(eeprom, CONFIG_SUB_IOT_FS_EEPROM_OFFSET + bd->offset + addr, data,
-			  size) != 0)) {
-		return -FAIL;
-	}
-
-	/* A write of the whole file replaces the statistics too */
-	if (dll_stats_find(bd, &stats_addr) && (addr < (stats_addr + DLL_STATS_SIZE)) &&
-	    (stats_addr < (addr + size))) {
-		dll_stats_valid = false;
-	}
-
-	return SUCCESS;
-}
-
-static blockdevice_driver_t eeprom_bd_driver = {
-	.init = eeprom_bd_init,
-	.read = eeprom_bd_read,
-	.program = eeprom_bd_program,
-	.erase_block_size = 0,
-	.write_block_size = UINT32_MAX,
-};
-
-/* The buffers are the default image, which is only read: it is in flash */
-static blockdevice_ram_t metadata_bd = {
-	.base.driver = &eeprom_bd_driver,
-	.base.size = METADATA_SIZE,
-	.base.offset = 0,
-	.buffer = d7ap_fs_metadata,
-};
-
-static blockdevice_ram_t permanent_bd = {
-	.base.driver = &eeprom_bd_driver,
-	.base.size = PERMANENT_SIZE,
-	.base.offset = METADATA_SIZE,
-	.buffer = d7ap_files_data,
-};
-
-blockdevice_t *const metadata_blockdevice = &metadata_bd.base;
-blockdevice_t *const persistent_files_blockdevice = &permanent_bd.base;
-
 /*
  * Only write the bytes that change: an STM32L0 takes about 3 ms for each, and most of them stay
  * the same when the EEPROM holds the file system of another firmware.
@@ -261,6 +206,65 @@ static int eeprom_update(off_t offset, const uint8_t *data, size_t size)
 	return 0;
 }
 
+static error_t eeprom_bd_program(blockdevice_t *bd, const uint8_t *data, uint32_t addr,
+				 uint32_t size)
+{
+	uint32_t stats_addr;
+
+	if ((addr > bd->size) || (size > (bd->size - addr))) {
+		return -ESIZE;
+	}
+
+	if (is_dll_stats(bd, addr, size)) {
+		memcpy(dll_stats, data, sizeof(dll_stats));
+		dll_stats_valid = true;
+		return SUCCESS;
+	}
+
+	/*
+	 * Many writes, among them those at each start, do not change anything. The supply can
+	 * drop during a write, which damages up to four bytes, and each write costs endurance.
+	 */
+	if (!eeprom_usable || (eeprom_update(CONFIG_SUB_IOT_FS_EEPROM_OFFSET + bd->offset + addr,
+					     data, size) != 0)) {
+		return -FAIL;
+	}
+
+	/* A write of the whole file replaces the statistics too */
+	if (dll_stats_find(bd, &stats_addr) && (addr < (stats_addr + DLL_STATS_SIZE)) &&
+	    (stats_addr < (addr + size))) {
+		dll_stats_valid = false;
+	}
+
+	return SUCCESS;
+}
+
+static blockdevice_driver_t eeprom_bd_driver = {
+	.init = eeprom_bd_init,
+	.read = eeprom_bd_read,
+	.program = eeprom_bd_program,
+	.erase_block_size = 0,
+	.write_block_size = UINT32_MAX,
+};
+
+/* The buffers are the default image, which is only read: it is in flash */
+static blockdevice_ram_t metadata_bd = {
+	.base.driver = &eeprom_bd_driver,
+	.base.size = METADATA_SIZE,
+	.base.offset = 0,
+	.buffer = d7ap_fs_metadata,
+};
+
+static blockdevice_ram_t permanent_bd = {
+	.base.driver = &eeprom_bd_driver,
+	.base.size = PERMANENT_SIZE,
+	.base.offset = METADATA_SIZE,
+	.buffer = d7ap_files_data,
+};
+
+blockdevice_t *const metadata_blockdevice = &metadata_bd.base;
+blockdevice_t *const persistent_files_blockdevice = &permanent_bd.base;
+
 static int image_prepare(void)
 {
 	struct image_header expected = {
@@ -270,6 +274,7 @@ static int image_prepare(void)
 	};
 	struct image_header header;
 	off_t header_offset;
+	uint64_t uid;
 	int err;
 
 	if (!device_is_ready(eeprom)) {
@@ -314,6 +319,18 @@ static int image_prepare(void)
 
 	err = eeprom_update(CONFIG_SUB_IOT_FS_EEPROM_OFFSET + METADATA_SIZE, d7ap_files_data,
 			    PERMANENT_SIZE);
+	if (err != 0) {
+		return err;
+	}
+
+	/*
+	 * The file with the UID is the first one. The stack only fills it in when it is all zero,
+	 * so write it before the header: when this is interrupted, all of it is done again.
+	 */
+	uid = sys_cpu_to_be64(hw_get_unique_id());
+	err = eeprom_update(CONFIG_SUB_IOT_FS_EEPROM_OFFSET + METADATA_SIZE +
+				    sizeof(d7ap_fs_file_header_t),
+			    (const uint8_t *)&uid, sizeof(uid));
 	if (err != 0) {
 		return err;
 	}

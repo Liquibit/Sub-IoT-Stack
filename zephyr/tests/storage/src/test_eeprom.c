@@ -13,6 +13,7 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/eeprom.h>
 #include <zephyr/drivers/hwinfo.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/ztest.h>
 
 #include "hwsystem.h"
@@ -22,6 +23,9 @@
 #define EEPROM_NODE DT_CHOSEN(zephyr_sub_iot_eeprom)
 
 static uint8_t eeprom_data[DT_PROP(EEPROM_NODE, size)];
+static int eeprom_write_count;
+/* The power is cut in the middle of the last one of these writes, 0: no power cut */
+static int eeprom_writes_left;
 /* Reads and writes that fail from now on */
 static int eeprom_failures;
 
@@ -54,7 +58,19 @@ static int test_eeprom_write(const struct device *dev, off_t offset, const void 
 	if (eeprom_fails()) {
 		return -EIO;
 	}
+	if (eeprom_writes_left < 0) {
+		return -EIO;
+	}
+	if (eeprom_writes_left == 1) {
+		eeprom_writes_left = -1;
+		memcpy(&eeprom_data[offset], data, len / 2U);
+		return -EIO;
+	}
+	if (eeprom_writes_left > 1) {
+		eeprom_writes_left--;
+	}
 	memcpy(&eeprom_data[offset], data, len);
+	eeprom_write_count++;
 
 	return 0;
 }
@@ -76,6 +92,51 @@ DEVICE_DT_DEFINE(EEPROM_NODE, NULL, NULL, NULL, NULL, POST_KERNEL, CONFIG_EEPROM
 		 &test_eeprom_api);
 
 static const struct device *const eeprom = DEVICE_DT_GET(EEPROM_NODE);
+
+/* Each write can damage the EEPROM when the supply drops: what does not change is not written */
+ZTEST(sub_iot_storage, test_unchanged_not_written)
+{
+	uint8_t data[40];
+
+	zassert_ok(sub_iot_storage_init());
+	eeprom_write_count = 0;
+	zassert_ok(sub_iot_storage_init());
+	zassert_equal(eeprom_write_count, 0, "Written at an unchanged start");
+
+	zassert_ok(blockdevice_read(persistent_files_blockdevice, data, 100, sizeof(data)));
+	zassert_ok(blockdevice_program(persistent_files_blockdevice, data, 100, sizeof(data)));
+	zassert_equal(eeprom_write_count, 0, "Unchanged data written");
+
+	data[39] ^= 0x5aU;
+	zassert_ok(blockdevice_program(persistent_files_blockdevice, data, 100, sizeof(data)));
+	zassert_equal(eeprom_write_count, 1);
+	zassert_equal(eeprom_data[CONFIG_SUB_IOT_FS_EEPROM_OFFSET + sizeof(d7ap_fs_metadata) + 139],
+		      data[39]);
+}
+
+/*
+ * The first start is interrupted at each write. The stack does not repair a UID which is partly
+ * written, so it must be complete once the header says that the EEPROM holds a file system.
+ */
+ZTEST(sub_iot_storage, test_uid_complete)
+{
+	uint8_t uid[sizeof(uint64_t)];
+	uint8_t buf[sizeof(uid)];
+	bool complete = false;
+
+	sys_put_be64(hw_get_unique_id(), uid);
+	for (int writes = 1; !complete; writes++) {
+		memset(eeprom_data, 0xff, sizeof(eeprom_data));
+		eeprom_writes_left = writes;
+		complete = (sub_iot_storage_init() == 0) && (eeprom_writes_left > 0);
+		eeprom_writes_left = 0;
+
+		zassert_ok(sub_iot_storage_init());
+		zassert_ok(blockdevice_read(persistent_files_blockdevice, buf,
+					    sizeof(d7ap_fs_file_header_t), sizeof(buf)));
+		zassert_mem_equal(buf, uid, sizeof(uid), "Damaged after %d writes", writes);
+	}
+}
 
 ZTEST(sub_iot_storage, test_damaged_magic_repaired)
 {

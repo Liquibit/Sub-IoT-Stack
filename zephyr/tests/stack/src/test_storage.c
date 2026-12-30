@@ -18,10 +18,12 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/eeprom.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/crc.h>
 #include <zephyr/ztest.h>
 
 #include "d7ap_fs.h"
+#include "hwsystem.h"
 
 #include "common.h"
 #include "storage_internal.h"
@@ -82,11 +84,21 @@ static bool eeprom_equals(off_t offset, const uint8_t *data, size_t len)
 	return true;
 }
 
-/* EEPROM holds the default file system image, as written by the provisioning */
+/* EEPROM holds the default file system image with the UID, as written by the provisioning */
 static bool image_default(void)
 {
+	/* The UID is in the first file */
+	const size_t uid = sizeof(d7ap_fs_file_header_t);
+	const size_t rest = uid + D7A_FILE_UID_SIZE;
+	uint8_t uid_data[D7A_FILE_UID_SIZE];
+
+	sys_put_be64(hw_get_unique_id(), uid_data);
+
 	return eeprom_equals(STORAGE_FS_OFFSET, d7ap_fs_metadata, sizeof(d7ap_fs_metadata)) &&
-	       eeprom_equals(STORAGE_FILES_OFFSET, d7ap_files_data, sizeof(d7ap_files_data));
+	       eeprom_equals(STORAGE_FILES_OFFSET, d7ap_files_data, uid) &&
+	       eeprom_equals(STORAGE_FILES_OFFSET + uid, uid_data, sizeof(uid_data)) &&
+	       eeprom_equals(STORAGE_FILES_OFFSET + rest, &d7ap_files_data[rest],
+			     sizeof(d7ap_files_data) - rest);
 }
 
 /* Blank EEPROM */
@@ -203,7 +215,6 @@ static void check_reprovisioned(void)
 	zassert_equal(ctx.rc[3], 0, "Read after reboot failed (%d)", ctx.rc[3]);
 	zassert_equal(ctx.value[0], default_value, "File not reset to its default content");
 
-	/* The default image has a blank UID, set again at boot */
 	zassert_equal(ctx.rc[4], 0, "UID read failed (%d)", ctx.rc[4]);
 	zassert_true(memcmp(ctx.uid, blank_uid, sizeof(ctx.uid)) != 0, "UID not set");
 }
