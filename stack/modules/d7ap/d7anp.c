@@ -149,13 +149,13 @@ static void foreground_scan_expired(void *arg)
 {
     (void)arg;
 
-    // the FG scan expiration may also happen while Tx is busy (d7anp_state = D7ANP_STATE_TRANSMIT) // TODO validate
-    assert(d7anp_state == D7ANP_STATE_FOREGROUND_SCAN || d7anp_state == D7ANP_STATE_TRANSMIT);
+    // the scan ended already, or a transmission interrupted it
+    if (d7anp_state != D7ANP_STATE_FOREGROUND_SCAN)
+        return;
+
     DPRINT("Foreground scan expired @%i", timer_get_counter_value());
 
-    if (d7anp_state == D7ANP_STATE_FOREGROUND_SCAN) // when in D7ANP_STATE_TRANSMIT d7anp_signal_packet_transmitted() will switch state
-      switch_state(D7ANP_STATE_IDLE);
-
+    switch_state(D7ANP_STATE_IDLE);
     dll_stop_foreground_scan();
     fg_scan_timeout_ticks = 0;
     d7atp_signal_foreground_scan_expired();
@@ -355,6 +355,10 @@ security:
 #else
     assert(packet->d7anp_ctrl.nls_method == AES_NONE); // when encryption is requested the MODULE_D7AP_NLS_ENABLED cmake option should be set
 #endif
+
+    // The end of a scan must not end the transaction this frame belongs to. After the transmission a new period starts, or
+    // the dialog ends.
+    timer_cancel_event(&d7anp_fg_scan_expired_timer);
 
     switch_state(D7ANP_STATE_TRANSMIT);
     dll_tx_frame(packet);

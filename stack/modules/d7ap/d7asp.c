@@ -61,6 +61,7 @@ typedef enum {
 struct d7asp_master_session {
     d7ap_session_config_t config;
     d7asp_master_session_state_t state;
+    bool is_overdue; /**< The deadline to send the first request passed while a response was still to be sent */
     uint8_t token;
     uint8_t progress_bitmap[REQUESTS_BITMAP_BYTE_COUNT];
     uint8_t success_bitmap[REQUESTS_BITMAP_BYTE_COUNT];
@@ -92,7 +93,15 @@ static packet_t* NGDEF(_current_response_packet);
 #define current_response_packet NG(_current_response_packet)
 
 static timer_event current_session_timer;
-static timer_event dormant_session_timer;
+// ends the wait of a session: of a dormant one for its timeout, of a pending one for the end of the dialog of another device
+static timer_event session_wait_timer;
+
+/*
+ * How long a pending session waits for the dialog of another device, 128 seconds. A request of that device can take this
+ * long: d7atp accepts an execution delay and a response period, or a listen period instead, of PERIOD_MAX (65536 ticks)
+ * each. Only a device which extends its dialog over and over takes longer.
+ */
+#define SEND_DEADLINE (2 * 65536UL)
 
 typedef enum {
     D7ASP_STATE_STOPPED,
@@ -132,6 +141,7 @@ static void mark_current_request_successful()
 
 static void init_master_session(d7asp_master_session_t* session) {
     session->state = D7ASP_MASTER_SESSION_IDLE;
+    session->is_overdue = false;
     do {
         session->token = get_rnd() % 0xFF;
     } while(session->token == 0);
@@ -150,6 +160,12 @@ static void init_master_session(d7asp_master_session_t* session) {
     // over the session, until we decide on session lifetime etc
 }
 
+static void complete_session() {
+    d7ap_stack_session_completed(current_master_session.token, current_master_session.progress_bitmap,
+                                   current_master_session.success_bitmap, current_master_session.next_request_id - 1);
+    init_master_session(&current_master_session);
+}
+
 static void flush_completed() {
     DPRINT("FIFO flush completed");
 
@@ -157,10 +173,7 @@ static void flush_completed() {
     // the RETRY_MODE pattern defined in the Configuration file
 
     // single flush of the FIFO without retry
-    d7ap_stack_session_completed(current_master_session.token, current_master_session.progress_bitmap,
-                                   current_master_session.success_bitmap, current_master_session.next_request_id - 1);
-    init_master_session(&current_master_session);
-    current_master_session.state = D7ASP_MASTER_SESSION_IDLE;
+    complete_session();
     d7atp_signal_dialog_termination();
     switch_state(D7ASP_STATE_IDLE);
 }
@@ -172,6 +185,15 @@ static void schedule_current_session() {
     DPRINT("Re-schedule immediately the current session");
     current_session_timer.next_event = 0;
     int rtc = timer_add_event(&current_session_timer);
+    assert(rtc == SUCCESS);
+}
+
+static void start_send_deadline() {
+    // the end of the dormant timeout may already be posted, it must not be taken for the deadline
+    timer_cancel_event(&session_wait_timer);
+
+    session_wait_timer.next_event = SEND_DEADLINE;
+    error_t rtc = timer_add_event(&session_wait_timer);
     assert(rtc == SUCCESS);
 }
 
@@ -197,11 +219,14 @@ static void flush_fifos()
     current_master_session.state = D7ASP_MASTER_SESSION_ACTIVE;
     if (d7asp_state == D7ASP_STATE_PENDING_MASTER)
     {
+        timer_cancel_event(&session_wait_timer);
         switch_state(D7ASP_STATE_MASTER);
         d7ap_stack_signal_active_master_session(current_master_session.token);
     }
 
+    // also the ID: a gateway which did not answer must not become the preferred one again when only weak ones answer
     current_responder_lowest_lb.lb = LB_MAX;
+    memset(current_responder_lowest_lb.id, 0x00, sizeof(current_responder_lowest_lb.id));
     DPRINT("Flushing FIFOs");
     hw_watchdog_feed(); // TODO do here?
 
@@ -231,7 +256,6 @@ static void flush_fifos()
             DPRINT("overriding addressee with preferred one");
             current_master_session.preferred_addressee.access_class = current_master_session.config.addressee.access_class;
             current_master_session.preferred_addressee.ctrl.nls_method = current_master_session.config.addressee.ctrl.nls_method;
-            current_master_session.config.addressee.ctrl.id_type = ID_TYPE_UID; // TODO no VID for now
             current_request_packet->d7anp_addressee = &current_master_session.preferred_addressee;
         }
 
@@ -257,7 +281,7 @@ static void flush_fifos()
     {
         // retrying request ...
         DPRINT("Current request retry count: %i", current_request_retry_count);
-        if (current_request_retry_count == single_request_retry_limit)
+        if (current_request_retry_count >= single_request_retry_limit)
         {
             // mark request as failed and pop
             mark_current_request_done();
@@ -356,6 +380,7 @@ static void dormant_session_timeout() {
   DPRINT("dormant session timeout");
   if(current_master_session.state == D7ASP_MASTER_SESSION_DORMANT) {
     current_master_session.state = D7ASP_MASTER_SESSION_PENDING_DORMANT_TIMEOUT;
+    start_send_deadline();
     if(d7asp_state == D7ASP_STATE_IDLE)
       d7asp_state = D7ASP_STATE_PENDING_MASTER;
 
@@ -364,12 +389,57 @@ static void dormant_session_timeout() {
   }
 }
 
+static void send_deadline_expired()
+{
+    if (d7asp_state == D7ASP_STATE_PENDING_MASTER)
+    {
+        // it is sent now, unless a request of another device is processed first
+        start_send_deadline();
+        return;
+    }
+
+    if (current_response_packet)
+    {
+        // the upper layer can still respond, and the dialog may end with the response
+        current_master_session.is_overdue = true;
+        return;
+    }
+
+    DPRINT("Not sent before the deadline, the requests fail");
+    // the dialog of the other device goes on: leave the state, the transport layer and the scan as they are
+    complete_session();
+}
+
+static void session_wait_timeout()
+{
+    if (current_master_session.state == D7ASP_MASTER_SESSION_DORMANT)
+        dormant_session_timeout();
+    else if (current_master_session.state >= D7ASP_MASTER_SESSION_PENDING &&
+             current_master_session.state != D7ASP_MASTER_SESSION_ACTIVE)
+        send_deadline_expired();
+}
+
+static void free_response_packet()
+{
+    packet_queue_free_packet(current_response_packet);
+    current_response_packet = NULL;
+
+    if (current_master_session.is_overdue)
+    {
+        // not from here: the dialog may end now, and then the session is sent
+        current_master_session.is_overdue = false;
+        session_wait_timer.next_event = 0;
+        error_t rtc = timer_add_event(&session_wait_timer);
+        assert(rtc == SUCCESS);
+    }
+}
+
 static void schedule_dormant_session(d7asp_master_session_t* dormant_session) {
   assert(dormant_session->state == D7ASP_MASTER_SESSION_DORMANT);
   timer_tick_t timeout = CT_DECOMPRESS(dormant_session->config.dormant_timeout);
   DPRINT("Sched dormant timeout in %i s", timeout);
-  dormant_session_timer.next_event = timeout * 1024;
-  error_t rtc = timer_add_event(&dormant_session_timer);
+  session_wait_timer.next_event = timeout * 1024;
+  error_t rtc = timer_add_event(&session_wait_timer);
   assert(rtc == SUCCESS);
 }
 
@@ -379,14 +449,18 @@ void d7asp_init()
 
     d7asp_state = D7ASP_STATE_IDLE;
     current_request_id = NO_ACTIVE_REQUEST_ID;
+    // the packets of a dialog the stack was stopped in are free again
+    current_request_packet = NULL;
+    current_response_packet = NULL;
 
     current_master_session.state = D7ASP_MASTER_SESSION_IDLE;
+    current_master_session.is_overdue = false;
     memcpy(current_responder_lowest_lb.id, (uint8_t[8]){ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, 8);
     memcpy(current_master_session.preferred_addressee.id, (uint8_t[8]){ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, 8);
     DPRINT("REQUESTS_BITMAP_BYTE_COUNT %d", REQUESTS_BITMAP_BYTE_COUNT);
     DPRINT("FIFO_MAX_REQUESTS_COUNT %d", MODULE_D7AP_FIFO_MAX_REQUESTS_COUNT);
 
-    timer_init_event(&dormant_session_timer, &dormant_session_timeout);
+    timer_init_event(&session_wait_timer, &session_wait_timeout);
     timer_init_event(&current_session_timer, &flush_fifos);
 }
 
@@ -394,7 +468,7 @@ void d7asp_stop()
 {
     d7asp_state = D7ASP_STATE_STOPPED;
     timer_cancel_event(&current_session_timer);
-    timer_cancel_event(&dormant_session_timer);
+    timer_cancel_event(&session_wait_timer);
 }
 
 uint8_t d7asp_master_session_create(d7ap_session_config_t* d7asp_master_session_config, uint8_t request_length) {
@@ -403,14 +477,16 @@ uint8_t d7asp_master_session_create(d7ap_session_config_t* d7asp_master_session_
     if (current_master_session.state != D7ASP_MASTER_SESSION_IDLE)
     {
         // Requests can be pushed in the FIFO by upper layer anytime
-        if ((current_master_session.config.addressee.access_class == d7asp_master_session_config->addressee.access_class) &&
+        bool is_same_session = ((current_master_session.config.addressee.access_class == d7asp_master_session_config->addressee.access_class) &&
                 (current_master_session.config.addressee.ctrl.nls_method == d7asp_master_session_config->addressee.ctrl.nls_method) &&
                 ((d7asp_master_session_config->qos.qos_resp_mode == SESSION_RESP_MODE_PREFERRED && current_master_session.config.qos.qos_resp_mode == SESSION_RESP_MODE_PREFERRED) ||
                 (current_master_session.config.addressee.ctrl.id_type == d7asp_master_session_config->addressee.ctrl.id_type && 
-                memcmp(current_master_session.config.addressee.id, d7asp_master_session_config->addressee.id, d7ap_addressee_id_length(d7asp_master_session_config->addressee.ctrl.id_type)) == 0)))
-            return (current_master_session.request_buffer_tail_idx + request_length < MODULE_D7AP_FIFO_COMMAND_BUFFER_SIZE) ? current_master_session.token : 0;
-        else
-            return 0;
+                memcmp(current_master_session.config.addressee.id, d7asp_master_session_config->addressee.id, d7ap_addressee_id_length(d7asp_master_session_config->addressee.ctrl.id_type)) == 0)));
+
+        if (is_same_session && current_master_session.request_buffer_tail_idx + request_length < MODULE_D7AP_FIFO_COMMAND_BUFFER_SIZE)
+            return current_master_session.token;
+
+        return 0;
         // TODO create a pending session or a dormant session if TO (DORM_TIMER) !=0
     }
 
@@ -497,7 +573,11 @@ error_t d7asp_send_response(uint8_t* payload, uint8_t length)
     else
         current_response_packet->d7atp_ctrl.ctrl_is_start = 0;
 
-    return(d7atp_send_response(current_response_packet));
+    error_t ret = d7atp_send_response(current_response_packet);
+    if (ret != SUCCESS)
+        d7atp_signal_transmission_failure(); // ends the transaction, no other event does
+
+    return ret;
 }
 
 uint8_t d7asp_queue_request(uint8_t session_token, uint8_t* alp_payload_buffer, uint8_t alp_payload_length, uint8_t expected_alp_response_length)
@@ -525,6 +605,7 @@ uint8_t d7asp_queue_request(uint8_t session_token, uint8_t* alp_payload_buffer, 
 
     if(current_master_session.state == D7ASP_MASTER_SESSION_IDLE) {
       current_master_session.state = D7ASP_MASTER_SESSION_PENDING;
+      start_send_deadline();
       DPRINT("converting IDLE session to PENDING");
     } else if(current_master_session.state == D7ASP_MASTER_SESSION_DORMANT) {
       DPRINT("session is dormant, not activating");
@@ -566,7 +647,14 @@ void d7asp_process_received_response(packet_t* packet, bool extension)
 
     assert(d7asp_state == D7ASP_STATE_MASTER);
     assert(packet->d7atp_dialog_id == current_master_session.token);
-    assert(packet->d7atp_transaction_id == current_request_id);
+
+    // the request is completed already, for example by the same response, and the next one is not sent yet
+    if (current_request_id == NO_ACTIVE_REQUEST_ID || packet->d7atp_transaction_id != current_request_id)
+    {
+        DPRINT("No request waits for this response, skipping segment");
+        packet_queue_free_packet(packet);
+        return;
+    }
 
     // received ack
     DPRINT("Received ACK for request ID %d", current_request_id);
@@ -577,7 +665,7 @@ void d7asp_process_received_response(packet_t* packet, bool extension)
         // upon successfull CSMA insertion. We don't care about response in these cases.
 
         if((current_master_session.config.qos.qos_resp_mode == SESSION_RESP_MODE_PREFERRED) 
-            && (current_master_session.config.addressee.ctrl.id_type == ID_TYPE_UID) 
+            && (current_request_packet->d7anp_addressee->ctrl.id_type == ID_TYPE_UID)
             && (packet->d7atp_ctrl.ctrl_xoff)) {
             DPRINT("preferred gateway answered that it should not be preferred, this should not count as an ACK");
             memcpy(current_master_session.preferred_addressee.id,
@@ -594,7 +682,7 @@ void d7asp_process_received_response(packet_t* packet, bool extension)
         mark_current_request_successful();
         mark_current_request_done();
         if(current_master_session.config.qos.qos_resp_mode == SESSION_RESP_MODE_PREFERRED
-           && ID_TYPE_IS_BROADCAST(current_master_session.config.addressee.ctrl.id_type))
+           && ID_TYPE_IS_BROADCAST(current_request_packet->d7anp_addressee->ctrl.id_type))
         {
             if(result.link_budget < current_responder_lowest_lb.lb && (!packet->d7atp_ctrl.ctrl_xoff))
             {
@@ -612,7 +700,7 @@ void d7asp_process_received_response(packet_t* packet, bool extension)
     packet_queue_free_packet(packet); // ACK can be cleaned
 
     /* In case of unicast session, it is acceptable to switch to the next request before the expiration of Tc */
-    if (!ID_TYPE_IS_BROADCAST(current_master_session.config.addressee.ctrl.id_type))
+    if (!ID_TYPE_IS_BROADCAST(current_request_packet->d7anp_addressee->ctrl.id_type))
     {
         DPRINT("Request completed, don't wait end of transaction");
         packet_queue_free_packet(current_request_packet);
@@ -635,14 +723,19 @@ void d7asp_process_received_response(packet_t* packet, bool extension)
         on_request_completed();
 }
 
+bool d7asp_is_ready_for_request()
+{
+    return d7asp_state == D7ASP_STATE_IDLE ||
+           d7asp_state == D7ASP_STATE_SLAVE ||
+           d7asp_state == D7ASP_STATE_PENDING_MASTER ||
+           d7asp_state == D7ASP_STATE_SLAVE_PENDING_MASTER;
+}
+
 bool d7asp_process_received_packet(packet_t* packet)
 {
     bool expect_upper_layer_resp_payload = false;
 
-    assert(d7asp_state == D7ASP_STATE_IDLE ||
-           d7asp_state == D7ASP_STATE_SLAVE ||
-           d7asp_state == D7ASP_STATE_PENDING_MASTER ||
-           d7asp_state == D7ASP_STATE_SLAVE_PENDING_MASTER);
+    assert(d7asp_is_ready_for_request());
 
     // received a request, start slave session, process and respond
     if (d7asp_state == D7ASP_STATE_IDLE)
@@ -680,6 +773,7 @@ bool d7asp_process_received_packet(packet_t* packet)
         memcmp(current_master_session.config.addressee.id, packet->d7anp_addressee->id, d7ap_addressee_id_length(packet->d7anp_addressee->ctrl.id_type)) == 0) {
         DPRINT("pending dormant session for requester");
         current_master_session.state = D7ASP_MASTER_SESSION_PENDING_DORMANT_TRIGGERED;
+        start_send_deadline(); // replaces the dormant timeout
     }
 
     /*
@@ -739,6 +833,11 @@ bool d7asp_process_received_packet(packet_t* packet)
 static void on_request_completed()
 {
     assert(d7asp_state == D7ASP_STATE_MASTER);
+
+    // the response completed the request before the end of the response period, flush_fifos() is scheduled already
+    if (current_request_id == NO_ACTIVE_REQUEST_ID)
+        return;
+
     DPRINT("request completed");
 
     if(current_master_session.config.qos.qos_resp_mode == SESSION_RESP_MODE_PREFERRED) {
@@ -799,8 +898,7 @@ void d7asp_signal_packet_transmitted(packet_t *packet)
 
         // when in slave session we can immediately cleanup the transmitted response.
         // requests (in master sessions) will be cleanup upon termination of the dialog.
-        current_response_packet = NULL;
-        packet_queue_free_packet(packet);
+        free_response_packet();
     }
 }
 
@@ -811,8 +909,7 @@ void d7asp_signal_transmission_failure()
     else if (d7asp_state == D7ASP_STATE_SLAVE ||
              d7asp_state == D7ASP_STATE_SLAVE_PENDING_MASTER)
     {
-        packet_queue_free_packet(current_response_packet);
-        current_response_packet = NULL;
+        free_response_packet();
     }
 }
 
@@ -821,8 +918,7 @@ void d7asp_signal_transaction_terminated()
     if (d7asp_state == D7ASP_STATE_SLAVE_WAITING_RESPONSE)
     {
         // the time window to respond is expired, so it is not possible to send a response anymore
-        packet_queue_free_packet(current_response_packet);
-        current_response_packet = NULL;
+        free_response_packet();
 
         if (current_master_session.state == D7ASP_MASTER_SESSION_ACTIVE)
             switch_state(D7ASP_STATE_SLAVE_PENDING_MASTER);
@@ -838,13 +934,13 @@ void d7asp_signal_transaction_terminated()
 void d7asp_signal_dialog_terminated()
 {
     assert(d7asp_state == D7ASP_STATE_SLAVE ||
-           d7asp_state == D7ASP_STATE_SLAVE_PENDING_MASTER);
+           d7asp_state == D7ASP_STATE_SLAVE_PENDING_MASTER ||
+           d7asp_state == D7ASP_STATE_SLAVE_WAITING_RESPONSE);
 
     if (current_response_packet)
     {
         DPRINT("Discard the response since the dialog is now terminated");
-        packet_queue_free_packet(current_response_packet);
-        current_response_packet = NULL;
+        free_response_packet();
     }
 
     switch_state(D7ASP_STATE_IDLE);

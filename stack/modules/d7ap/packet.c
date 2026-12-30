@@ -140,7 +140,7 @@ void packet_disassemble(packet_t* packet)
 
         // the headers may run past the end of a corrupt frame, or leave more than a payload can hold
         if (data_idx + 2 > packet->hw_radio_packet.length ||
-            packet->hw_radio_packet.length - data_idx - 2 > sizeof(packet->payload))
+            packet->hw_radio_packet.length > data_idx + 2 + sizeof(packet->payload))
             goto cleanup;
 
         // extract payload

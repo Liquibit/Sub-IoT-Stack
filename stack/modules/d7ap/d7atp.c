@@ -91,6 +91,19 @@ typedef enum {
 static state_t NGDEF(_d7atp_state) = D7ATP_STATE_STOPPED;
 #define d7atp_state NG(_d7atp_state)
 
+/*
+ * The longest period a peer can have this device spend on one request, about 64 seconds. Sub-IoT computes its periods in
+ * 16 bits, so its devices do not ask for more. Others can ask for up to 8 minutes, in which this device answers nobody else.
+ */
+#define PERIOD_MAX 65536
+#define PERIOD_MAX_CT 0xD0 // compressed: 16 * 4^6
+
+/*
+ * Largest response timeout to announce: the devices in the field compute with it in 16 bits, signed, and never answer a
+ * request with a longer one. It is a compressed time.
+ */
+#define RESPONSE_TIMEOUT_MAX 32768
+
 #define IS_IN_MASTER_TRANSACTION() (d7atp_state == D7ATP_STATE_MASTER_TRANSACTION_REQUEST_PERIOD || \
                                     d7atp_state == D7ATP_STATE_MASTER_TRANSACTION_RESPONSE_PERIOD)
 
@@ -188,7 +201,7 @@ static void response_period_timeout_handler()
         d7anp_stop_foreground_scan();
         terminate_dialog();
     }
-    else if (current_Tl_received > 0)
+    else
     {
         d7anp_set_foreground_scan_timeout(current_Tl_received);
         d7anp_start_foreground_scan();
@@ -386,14 +399,20 @@ error_t d7atp_send_request(uint8_t dialog_id, uint8_t transaction_id, bool is_la
         uint16_t tx_duration_response = phy_calculate_tx_duration(active_addressee_access_profile.channel_header.ch_class,
                                                                   active_addressee_access_profile.channel_header.ch_coding,
                                                                   expected_response_length, false);
-        uint8_t nb = 1;
+        uint32_t nb = 1;
         if (packet->d7anp_addressee->ctrl.id_type == ID_TYPE_NOID)
             nb = 32;
         else if (packet->d7anp_addressee->ctrl.id_type == ID_TYPE_NBID)
+        {
             nb = CT_DECOMPRESS(packet->d7anp_addressee->id[0]);
+            if (nb > UINT8_MAX) // more only gives a longer timeout than the maximum
+                nb = UINT8_MAX;
+        }
 
         // Tc(NB, LEN, CH) = ceil((SFC  * NB  + 1) * TTX(CH, LEN) + TG) with NB the number of concurrent devices and SF the collision Avoidance Spreading Factor
-        uint16_t resp_tc = (SFc * nb + 1) * tx_duration_response + t_g;
+        uint32_t resp_tc = (SFc * nb + 1) * tx_duration_response + t_g;
+        if (resp_tc > RESPONSE_TIMEOUT_MAX)
+            resp_tc = RESPONSE_TIMEOUT_MAX;
         packet->d7atp_tc = compress_data(resp_tc, true);
 
         DPRINT("Tc <%i (Ti)> Tc <0x%02x (CT)> Tx duration <%i>", resp_tc, packet->d7atp_tc, tx_duration_response);
@@ -614,9 +633,16 @@ void d7atp_process_received_packet(packet_t* packet)
     bool extension = false;
     timer_tick_t Tc = 0;
 
-    assert(d7atp_state == D7ATP_STATE_MASTER_TRANSACTION_RESPONSE_PERIOD
-           || d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_RESPONSE_PERIOD
-           || d7atp_state == D7ATP_STATE_IDLE); // IDLE: when doing channel scanning outside of transaction
+    // The receiver can be on while no frame is expected: a scan goes on until the next own request is sent, and starts again
+    // when the DLL configuration changes during a dialog. IDLE: when doing channel scanning outside of transaction
+    if (d7atp_state != D7ATP_STATE_MASTER_TRANSACTION_RESPONSE_PERIOD &&
+        !((d7atp_state == D7ATP_STATE_SLAVE_TRANSACTION_RESPONSE_PERIOD || d7atp_state == D7ATP_STATE_IDLE) &&
+          d7asp_is_ready_for_request()))
+    {
+        DPRINT("No segment expected in this state, skipping segment");
+        packet_queue_free_packet(packet);
+        return;
+    }
 
     // copy addressee from NP origin
     current_addressee.ctrl.id_type = packet->d7anp_ctrl.origin_id_type;
@@ -627,11 +653,11 @@ void d7atp_process_received_packet(packet_t* packet)
 
     DPRINT("Recvd dialog %i trans id %i, curr %i - %i", packet->d7atp_dialog_id, packet->d7atp_transaction_id, current_dialog_id, current_transaction_id);
 
-    if (packet->d7atp_tl)
-        current_Tl_received = CT_DECOMPRESS(packet->d7atp_tl);
-    else
-        current_Tl_received = 0;
-    DPRINT("Tl=%i (CT) -> %i (Ti) ", packet->d7atp_tl, current_Tl_received);
+    // only for the segments which are not skipped below: the listen period of the ongoing dialog must not change
+    timer_tick_t Tl = packet->d7atp_tl ? CT_DECOMPRESS(packet->d7atp_tl) : 0;
+    if (Tl > PERIOD_MAX)
+        Tl = PERIOD_MAX;
+    DPRINT("Tl=%i (CT) -> %i (Ti) ", packet->d7atp_tl, Tl);
     if (IS_IN_MASTER_TRANSACTION())
     {
         if (packet->d7atp_dialog_id != current_dialog_id || packet->d7atp_transaction_id != current_transaction_id)
@@ -640,6 +666,8 @@ void d7atp_process_received_packet(packet_t* packet)
             packet_queue_free_packet(packet);
             return;
         }
+
+        current_Tl_received = Tl;
 
         // Check if a new dialog initiated by the responder is allowed
         if (packet->d7atp_ctrl.ctrl_is_start)
@@ -689,16 +717,34 @@ void d7atp_process_received_packet(packet_t* packet)
             return;
         }
 
+        current_Tl_received = Tl;
+
          // The FG scan is only started when the response period expires.
         if (packet->d7atp_ctrl.ctrl_is_ack_requested)
         {
             Tc = CT_DECOMPRESS(packet->d7atp_tc);
+            // a response sent early in a long response period is received as well
+            if (Tc > PERIOD_MAX)
+            {
+                Tc = PERIOD_MAX;
+                packet->d7atp_tc = PERIOD_MAX_CT;
+            }
 
             DPRINT("Tc=%i (CT) -> %i (Ti) ", packet->d7atp_tc, Tc);
 
             // extend Tc with Te
             if (packet->d7atp_ctrl.ctrl_te)
-                Tc += CT_DECOMPRESS(packet->d7atp_te);
+            {
+                timer_tick_t Te = CT_DECOMPRESS(packet->d7atp_te);
+                // the requester does not listen before the end of the execution delay
+                if (Te > PERIOD_MAX)
+                {
+                    DPRINT("Discard the request since its execution delay is too long");
+                    packet_queue_free_packet(packet);
+                    return;
+                }
+                Tc += Te;
+            }
 
             // We choose to start the FG scan after the execution delay and the response period so Tl = Tl - Tc - Te
             stop_dialog_after_tx = false;
@@ -770,7 +816,8 @@ void d7atp_process_received_packet(packet_t* packet)
 
                 // if ACK requested and no response payload expected, send the ack now
                 packet->payload_length = 0;
-                d7atp_send_response(packet);
+                if (d7atp_send_response(packet) != SUCCESS)
+                    d7atp_signal_transmission_failure(); // ends the transaction, no other event does
             }
         }
         else if (current_Tl_received == 0)
