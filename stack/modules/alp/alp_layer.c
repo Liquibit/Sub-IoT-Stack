@@ -100,6 +100,9 @@ static alp_command_t* command_fifo_buffer[MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT];
 // one to process, and one for its response
 _Static_assert(MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT >= 2, "ALP needs at least 2 commands");
 
+#define TAG_RESPONSE_SIZE 2
+#define INTERFACE_STATUS_HEADER_SIZE 3
+
 static bool commands_exhausted = false;
 static timer_tick_t commands_exhausted_time;
 
@@ -170,6 +173,31 @@ static void signal_command_completed(alp_itf_id_t origin_itf_id, uint8_t tag_id,
 {
     if((origin_itf_id == ALP_ITF_ID_HOST) && (init_args != NULL) && (init_args->alp_command_completed_cb != NULL))
         init_args->alp_command_completed_cb(tag_id, success);
+}
+
+// Free a command which failed before it was forwarded. The application waits for the end of its commands with a tag.
+static void abort_command(alp_command_t* command)
+{
+    alp_itf_id_t origin_itf_id = command->origin_itf_id;
+    uint8_t tag_id = command->tag_id;
+    free_command(command);
+    if(tag_id != 0)
+        signal_command_completed(origin_itf_id, tag_id, false);
+}
+
+void alp_layer_abort_commands()
+{
+    uint8_t tag_ids[MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT];
+    uint8_t count = 0;
+    for(uint8_t i = 0; i < MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT; i++) {
+        if(commands[i].is_active && (commands[i].origin_itf_id == ALP_ITF_ID_HOST) && (commands[i].tag_id != 0))
+            tag_ids[count++] = commands[i].tag_id;
+    }
+
+    // free all of them first, the application may send its next command from the callback
+    alp_layer_free_commands();
+    for(uint8_t i = 0; i < count; i++)
+        signal_command_completed(ALP_ITF_ID_HOST, tag_ids[i], false);
 }
 
 static bool free_unanswered_commands()
@@ -361,43 +389,81 @@ static void stop_current_interface()
     }
 }
 
+static alp_interface_t* find_interface(uint8_t itf_id)
+{
+    for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
+        if ((interfaces[i] != NULL) && (interfaces[i]->itf_id == itf_id)) {
+            return interfaces[i];
+        }
+    }
+
+    DPRINT("interface %i not found", itf_id);
+    return NULL;
+}
+
+// Only one of the unique interfaces is active at a time. One which fails to start is not marked as stopped: the next
+// command forwarded over it tries again. Until then D7AP, which needs nobody to send first, keeps the device reachable.
+static error_t start_interface(alp_interface_t* interface)
+{
+    if(interface->deinit == current_itf_deinit) // interface is already inited
+        return SUCCESS;
+
+    stop_current_interface();
+    error_t err = interface->init();
+    if(err < 0) {
+        interface->deinit();
+        log_print_error_string("failed to init interface %i with error %i", interface->itf_id, err);
+        alp_interface_t* d7ap_interface = find_interface(ALP_ITF_ID_D7ASP);
+        if(d7ap_interface && (d7ap_interface != interface))
+            start_interface(d7ap_interface);
+        return err;
+    }
+
+    current_itf_deinit = interface->deinit;
+    return SUCCESS;
+}
+
 static void itf_ctrl_file_callback(uint8_t file_id)
 {
-    error_t err;
+    (void)file_id; // suppress unused warning
+    itf_ctrl_t itf_ctrl;
     uint32_t file_length = USER_FILE_ALP_CTRL_SIZE;
-    err = d7ap_fs_read_file(
-        USER_FILE_ALP_CTRL_FILE_ID, 0, (uint8_t*)&current_itf_ctrl.raw_itf_ctrl, &file_length, ROOT_AUTH);
-    if (err != SUCCESS) {
-        log_print_error_string("alp_layer: stack ctrl file callback: read file returned error %i", err);
-        current_itf_ctrl = (itf_ctrl_t) {
-            .action = ITF_STOP,
-            .interface = 0
-        };
-    }
-    if (current_itf_ctrl.action == ITF_STOP) {
+    error_t err = d7ap_fs_read_file(
+        USER_FILE_ALP_CTRL_FILE_ID, 0, (uint8_t*)&itf_ctrl.raw_itf_ctrl, &file_length, ROOT_AUTH);
+    if ((err == SUCCESS) && (itf_ctrl.action == ITF_STOP)) {
+        current_itf_ctrl = itf_ctrl;
         stop_current_interface();
-    } else {
-        for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
-            if(interfaces[i] && (interfaces[i]->itf_id == current_itf_ctrl.interface)) {
-                if (interfaces[i]->unique && interfaces[i]->init) {
-                    if (interfaces[i]->deinit == current_itf_deinit) // interface is already inited
-                        return;
-                    stop_current_interface();
-                    err = interfaces[i]->init();
-                    current_itf_deinit = interfaces[i]->deinit;
-                    if(err < 0) {
-                        current_itf_deinit();
-                        current_itf_deinit = NULL;
-                        current_itf_ctrl.action = ITF_STOP;
-                        log_print_error_string("failed to init interface %i with error %i. Stopping", current_itf_ctrl.interface, err);
-                    }
-                }
-                return;
-            }
-        }
-        log_print_error_string(
-            "tried to start an interface (%i) that is not registered", current_itf_ctrl.interface);
+        return;
     }
+
+    alp_interface_t* interface = NULL;
+    if (err != SUCCESS)
+        log_print_error_string("alp_layer: stack ctrl file callback: read file returned error %i", err);
+    else {
+        interface = find_interface(itf_ctrl.interface);
+        if (!interface || !interface->unique || !interface->init) {
+            log_print_error_string("tried to start an interface (%i) that is not registered", itf_ctrl.interface);
+            interface = NULL;
+        }
+    }
+
+    if (!interface) {
+        // Nobody asked to stop: keep what is running, or start D7AP, else the device cannot be reached to repair the file
+        if (current_itf_deinit != NULL)
+            return;
+        itf_ctrl = (itf_ctrl_t) { .action = ITF_START, .interface = ALP_ITF_ID_D7ASP };
+        interface = find_interface(ALP_ITF_ID_D7ASP);
+    }
+
+    current_itf_ctrl = itf_ctrl;
+    if (interface)
+        start_interface(interface);
+}
+
+void alp_layer_restart_interface()
+{
+    stop_current_interface();
+    itf_ctrl_file_callback(USER_FILE_ALP_CTRL_FILE_ID);
 }
 
 static void init_auth_key_files()
@@ -456,11 +522,9 @@ void alp_layer_init(alp_init_args_t* alp_init_args, bool forward_unsollicited_ov
 
   sched_register_task(&process_async);
 
-  if(fs_file_stat(USER_FILE_ALP_CTRL_FILE_ID)) {
+  if(fs_file_stat(USER_FILE_ALP_CTRL_FILE_ID))
     d7ap_fs_register_file_modified_callback(USER_FILE_ALP_CTRL_FILE_ID, &itf_ctrl_file_callback);
-    itf_ctrl_file_callback(USER_FILE_ALP_CTRL_FILE_ID);
-  } else
-    current_itf_ctrl.raw_itf_ctrl = 0;
+  itf_ctrl_file_callback(USER_FILE_ALP_CTRL_FILE_ID);
 }
 
 void alp_layer_register_interface(alp_interface_t* interface) {
@@ -617,36 +681,35 @@ static alp_status_codes_t process_op_indirect_forward(
     alp_action_t* action, uint8_t* itf_id, alp_interface_config_t* session_config)
 {
     DPRINT("indirect fwd");
-    bool re_read = false;
-    if ((previous_interface_file_id != action->indirect_interface_operand.interface_file_id)
-        || interface_file_changed) {
-        re_read = true;
-        interface_file_changed = false;
-        if (previous_interface_file_id != action->indirect_interface_operand.interface_file_id) {
-            if (fs_file_stat(action->indirect_interface_operand.interface_file_id) != NULL) {
-                if (interface_file_registered)
-                    d7ap_fs_unregister_file_modified_callback(previous_interface_file_id);
-                interface_file_registered = d7ap_fs_register_file_modified_callback(action->indirect_interface_operand.interface_file_id, &interface_file_changed_callback);
-                uint32_t length = 1;
-                d7ap_fs_read_file(action->indirect_interface_operand.interface_file_id, 0, itf_id, &length, ROOT_AUTH);
-                previous_interface_file_id = action->indirect_interface_operand.interface_file_id;
-            } else
-                return ALP_STATUS_WRONG_OPERAND_FORMAT;
-        } else {
-            *itf_id = session_config_saved.itf_id;
+    uint8_t file_id = action->indirect_interface_operand.interface_file_id;
+    // without the callback a change goes unnoticed
+    bool re_read = interface_file_changed || !interface_file_registered || (previous_interface_file_id != file_id);
+    if (re_read) {
+        interface_file_changed = true; // until all of it is read
+        if (fs_file_stat(file_id) == NULL)
+            return ALP_STATUS_WRONG_OPERAND_FORMAT;
+        if (!interface_file_registered || (previous_interface_file_id != file_id)) {
+            if (interface_file_registered)
+                d7ap_fs_unregister_file_modified_callback(previous_interface_file_id);
+            interface_file_registered = d7ap_fs_register_file_modified_callback(file_id, &interface_file_changed_callback);
+            previous_interface_file_id = file_id;
         }
-    } else {
-        *itf_id = session_config_saved.itf_id;
+        uint32_t length = 1;
+        int rc = d7ap_fs_read_file(file_id, 0, &session_config_saved.itf_id, &length, ROOT_AUTH);
+        if (rc != SUCCESS)
+            return alp_translate_error(rc);
     }
+    *itf_id = session_config_saved.itf_id;
 
     for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
         if (interfaces[i] && (*itf_id == interfaces[i]->itf_id)) {
             session_config->itf_id = *itf_id;
             if (re_read) {
-                session_config_saved.itf_id = *itf_id;
                 uint32_t itf_cfg_len = interfaces[i]->itf_cfg_len;
-                d7ap_fs_read_file(action->indirect_interface_operand.interface_file_id, 1,
-                    session_config_saved.itf_config, &itf_cfg_len, ROOT_AUTH);
+                int rc = d7ap_fs_read_file(file_id, 1, session_config_saved.itf_config, &itf_cfg_len, ROOT_AUTH);
+                if (rc != SUCCESS)
+                    return alp_translate_error(rc);
+                interface_file_changed = false;
             }
             if (!action->ctrl.b7)
                 memcpy(session_config->itf_config, session_config_saved.itf_config, interfaces[i]->itf_cfg_len);
@@ -768,9 +831,11 @@ static void forward_command(alp_command_t* command, alp_interface_config_t* itf_
                     log_print_error_string("tried to forward something over a unique itf while stack stop is active");
                     return;
                 } else if(interfaces[i]->deinit != current_itf_deinit) {
-                    stop_current_interface();
-                    interfaces[i]->init();
-                    current_itf_deinit = interfaces[i]->deinit;
+                    error_t err = start_interface(interfaces[i]);
+                    if(err != SUCCESS) {
+                        complete_command(command, err, &empty_itf_status);
+                        return;
+                    }
 
                     current_itf_ctrl.interface = interfaces[i]->itf_id;
                     d7ap_fs_write_file_with_callback(USER_FILE_ALP_CTRL_FILE_ID, 0, (uint8_t*)&current_itf_ctrl.raw_itf_ctrl, USER_FILE_ALP_CTRL_SIZE, ROOT_AUTH, false);
@@ -809,18 +874,6 @@ static void forward_command(alp_command_t* command, alp_interface_config_t* itf_
     complete_command(command, ALP_STATUS_WRONG_OPERAND_FORMAT, &empty_itf_status);
 }
 
-static alp_interface_t* find_interface(uint8_t itf_id)
-{
-    for (uint8_t i = 0; i < MODULE_ALP_INTERFACE_CNT; i++) {
-        if ((interfaces[i] != NULL) && (interfaces[i]->itf_id == itf_id)) {
-            return interfaces[i];
-        }
-    }
-
-    DPRINT("interface %i not found", itf_id);
-    return NULL;
-}
-
 static error_t transmit_response(
     alp_command_t* resp, alp_itf_id_t transmit_itf, alp_interface_status_t* origin_itf_status)
 {
@@ -847,21 +900,132 @@ static error_t transmit_response(
     uint8_t alp_response_length = (uint8_t)fifo_get_size(&resp->alp_command_fifo);
     uint8_t expected_response_length = 0; // TODO alp_get_expected_response_length(&resp->alp_command_fifo);
     DPRINT("interface found, sending len %i, expect %i answer", alp_response_length, expected_response_length);
-    return interface->send_command(
+    error_t err = interface->send_command(
         resp->alp_command, alp_response_length, expected_response_length, &resp->trans_id, NULL);
+    if (err != SUCCESS)
+        log_print_error_string("response of %i bytes over itf %i failed with error %i", alp_response_length, transmit_itf, err);
+    return err;
+}
+
+static bool is_answered_over_serial(alp_command_t* command)
+{
+    if (command->is_serial_copy)
+        return true;
+
+    alp_command_t* request = command->has_request ? command->request : command;
+    return (request != NULL) && (request->origin_itf_id == ALP_ITF_ID_SERIAL);
+}
+
+// Can the answer to this command be sent, or is there too much data before it?
+static bool has_room_for_serial_answer(alp_command_t* command)
+{
+#ifdef MODULE_ALP_SERIAL_INTERFACE_ENABLED
+    uint8_t max_size = ALP_PAYLOAD_MAX_SIZE; // not known before the command is processed
+    if (command->is_forward_completed)
+        max_size = TAG_RESPONSE_SIZE + INTERFACE_STATUS_HEADER_SIZE + command->origin_itf_status.len;
+    else if (command->has_request || command->is_serial_copy)
+        max_size = fifo_get_size(&command->alp_command_fifo); // the same actions, in another order
+
+    if (serial_interface_has_room(1, max_size))
+        return true;
+
+#ifdef FRAMEWORK_MODEM_INTERFACE_USE_INTERRUPT_LINES
+    // The host may not listen for a while. Do not wait for it when this takes the last command that is free for a
+    // request from another interface.
+    uint8_t free_count = 0;
+    for (uint8_t i = 0; i < MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT; i++)
+        free_count += !commands[i].is_active;
+    return free_count < 2;
+#else
+    return false;
+#endif
+#else
+    (void)command; // suppress unused warning
+    return true;
+#endif
+}
+
+// The answer to the serial host also holds the data it sent itself. The separate copy of this data must not take the room
+// of the answer, which ends the command.
+static bool has_room_for_serial_copy(alp_command_t* command, alp_command_t* resp_command)
+{
+#ifdef MODULE_ALP_SERIAL_INTERFACE_ENABLED
+    if (command->origin_itf_id != ALP_ITF_ID_SERIAL || !command->respond_when_completed)
+        return true;
+
+    uint16_t copy_size = fifo_get_size(&resp_command->alp_command_fifo) + INTERFACE_STATUS_HEADER_SIZE + command->origin_itf_status.len;
+    return serial_interface_has_room(2, 2 * copy_size + TAG_RESPONSE_SIZE);
+#else
+    (void)command; // suppress unused warning
+    (void)resp_command;
+    return true;
+#endif
+}
+
+// Data from another interface is acknowledged already, so nobody sends it again when its copy is lost. Only the copy
+// waits: a later request must find the command processed. A response is not held back for it.
+static bool has_serial_copy_to_wait(alp_command_t* command, alp_command_t* resp_command)
+{
+#ifdef MODULE_ALP_SERIAL_INTERFACE_ENABLED
+    uint16_t copy_size = fifo_get_size(&resp_command->alp_command_fifo) + INTERFACE_STATUS_HEADER_SIZE + command->origin_itf_status.len;
+    if (!fwd_unsollicited_serial || command->respond_when_completed || copy_size > ALP_PAYLOAD_MAX_SIZE)
+        return false;
+
+    for (uint8_t i = 0; i < MODULE_ALP_MAX_ACTIVE_COMMAND_COUNT; i++) {
+        if (commands[i].is_serial_copy)
+            return true; // stay in order
+    }
+
+    return !serial_interface_has_room(1, copy_size);
+#else
+    (void)command; // suppress unused warning
+    (void)resp_command;
+    return false;
+#endif
+}
+
+// Take the first command from the queue which can be processed now. The answers to the serial host wait until there is
+// room for them, and stay in order. The other commands pass them: a requester on the air only listens for a short time.
+static alp_command_t* unqueue_next_command()
+{
+    alp_command_t* next = NULL;
+    alp_command_t* queued;
+    bool is_serial_busy = false;
+    for (uint16_t n = fifo_get_size(&command_fifo) / sizeof(alp_command_t*); n > 0; n--) {
+        fifo_pop(&command_fifo, (uint8_t*)&queued, sizeof(alp_command_t*));
+        if (next == NULL) {
+            bool over_serial = is_answered_over_serial(queued);
+            if (over_serial && !is_serial_busy)
+                is_serial_busy = !has_room_for_serial_answer(queued);
+            if (!over_serial || !is_serial_busy) {
+                next = queued;
+                next->is_queued = false;
+                continue;
+            }
+        }
+        fifo_put(&command_fifo, (uint8_t*)&queued, sizeof(alp_command_t*));
+    }
+
+    return next;
 }
 
 static void process_async(void* arg)
 {
     (void)arg; // suppress unused warning
-    static alp_command_t* command = NULL;
-    if (fifo_pop(&command_fifo, (void*)&command, sizeof(alp_command_t*)) != SUCCESS) {
-        return;
-    }
-    command->is_queued = false;
+    alp_command_t* command = unqueue_next_command();
 
+    // Also when all of them wait: the task which sends the serial data has the same priority, so it runs in between
     if (fifo_get_size(&command_fifo) > 0) {
         sched_post_task_prio(&process_async, MIN_PRIORITY, 0);
+    }
+
+    if (command == NULL)
+        return;
+
+    if (command->is_serial_copy) {
+        transmit_response(command, ALP_ITF_ID_SERIAL, NULL);
+        free_command(command);
+        return;
     }
 
     DPRINT("process command");
@@ -871,6 +1035,7 @@ static void process_async(void* arg)
     assert(resp_command != NULL);
     static alp_action_t action;
     bool error = false;
+    bool is_copy_waiting = false;
 
     authentication_t origin_auth;
     switch(command->origin_itf_id) {
@@ -895,12 +1060,17 @@ static void process_async(void* arg)
             log_print_error_string("parsing failed in process async, the action we tried could be %i",
                 action.ctrl
                     .operation); // we are not sure here that the operation got read but could still be nice to know
-            free_command(command);
+            if (command->origin_itf_id == ALP_ITF_ID_SERIAL) {
+                error = true; // the host gets a response, when it requested one before this action
+                break;
+            }
             free_command(resp_command);
+            abort_command(command);
             sched_post_task(&process_async);
             return;
         }
         alp_status_codes_t alp_status;
+        uint16_t resp_size = fifo_get_size(&resp_command->alp_command_fifo);
         switch (action.ctrl.operation) {
         case ALP_OP_READ_FILE_DATA:
             alp_status = process_op_read_file_data(&action, resp_command, command, origin_auth);
@@ -922,6 +1092,10 @@ static void process_async(void* arg)
             break;
         case ALP_OP_RESPONSE_TAG:;
             uint8_t resp_tag_id;
+            if(command->is_tag_requested && command->origin_itf_id == ALP_ITF_ID_SERIAL) {
+                alp_status = ALP_STATUS_WRONG_OPERAND_FORMAT; // not a response: the host waits for one itself
+                break;
+            }
             alp_status = process_op_response_tag(&action, command, &resp_tag_id, &command->is_response_completed, &command->is_response_error);
             command->is_response = true;
             if((command->tag_id != resp_tag_id) && (command->tag_id != 0)) {
@@ -958,7 +1132,13 @@ static void process_async(void* arg)
         default:
             alp_status = ALP_STATUS_UNKNOWN_OPERATION;
         }
+        if(alp_status == ALP_STATUS_OK && command->is_tag_requested && command->respond_when_completed && command->origin_itf_id != ALP_ITF_ID_HOST
+           && fifo_get_size(&resp_command->alp_command_fifo) > ALP_PAYLOAD_MAX_SIZE - TAG_RESPONSE_SIZE)
+            alp_status = ALP_STATUS_FIFO_OUT_OF_BOUNDS; // no room for the tag response
+
         if(alp_status != ALP_STATUS_OK && alp_status != ALP_STATUS_PARTIALLY_COMPLETED) {
+            // the response only contains complete actions
+            fifo_init_filled(&resp_command->alp_command_fifo, resp_command->alp_command, resp_size, ALP_PAYLOAD_MAX_SIZE);
             //should BREAK QUERY FAILED also return error?
             //TODO put error code in action status and send to requester
             error = (alp_status != ALP_STATUS_BREAK_QUERY_FAILED);
@@ -1053,9 +1233,15 @@ static void process_async(void* arg)
         if (resp_command->is_unsollicited) {
             DPRINT("Unsollicited data with forward over serial enabled: %i", fwd_unsollicited_serial);
             // if serial is connected, transmit it over serial but also let the host know what happened
-            if(fwd_unsollicited_serial)
+            is_copy_waiting = has_serial_copy_to_wait(command, resp_command);
+            if(is_copy_waiting)
+                alp_append_interface_status(resp_command, &command->origin_itf_status);
+            else if(fwd_unsollicited_serial && has_room_for_serial_copy(command, resp_command))
                 transmit_response(resp_command, ALP_ITF_ID_SERIAL, &command->origin_itf_status);
+            uint16_t copy_size = fifo_get_size(&resp_command->alp_command_fifo);
             transmit_response(resp_command, ALP_ITF_ID_HOST, &command->origin_itf_status);
+            if(is_copy_waiting) // the application may have taken the data from the fifo
+                fifo_init_filled(&resp_command->alp_command_fifo, resp_command->alp_command, copy_size, ALP_PAYLOAD_MAX_SIZE);
         }
 
         // uint8_t resp_cmd_size = fifo_get_size(&resp_command->alp_command_fifo);
@@ -1068,22 +1254,27 @@ static void process_async(void* arg)
             if (command->is_tag_requested && command->origin_itf_id != ALP_ITF_ID_HOST) {
                 // make sure to respond when requested, even if there is no response payload
                 // when the request originates from another interface it will already contain a tagresponse, since we always request a tag on forwarding
-                // TODO set err flag
                 if(!alp_append_tag_response_action(resp_command, command->tag_id, true, error)) {
-                    log_print_error_string("process async: tag is requested but no room (%i) for tag", fifo_get_size(&resp_command->alp_command_fifo));
-                    free_command(command);
-                    free_command(resp_command);
-                    return;
+                    // the tag was requested after the actions which fill the response: drop their data, not the end of the command
+                    log_print_error_string("process async: tag is requested but no room for tag");
+                    fifo_clear(&resp_command->alp_command_fifo);
+                    error = true;
+                    alp_append_tag_response_action(resp_command, command->tag_id, true, error);
                 }
-
             }
             transmit_response(resp_command, command->origin_itf_id, NULL);
         }
     }
     
-    free_command(resp_command);
-    free_command(command);
-    return;
+    if (is_copy_waiting) {
+        resp_command->is_serial_copy = true;
+        queue_command(resp_command);
+    } else
+        free_command(resp_command);
+    if (error)
+        abort_command(command);
+    else
+        free_command(command);
 }
 
 bool alp_layer_process(alp_command_t* command)
@@ -1092,7 +1283,15 @@ bool alp_layer_process(alp_command_t* command)
     int expected_response_length = alp_get_expected_response_length(command);
     if(expected_response_length < 0) {
         log_print_error_string("alp_layer_process, alp_get_expected_response_length failed with error: %i", expected_response_length);
-        free_command(command);
+        bool is_serial = (command->origin_itf_id == ALP_ITF_ID_SERIAL);
+        command->respond_when_completed = is_serial
+            && alp_find_tag_request(command->alp_command, fifo_get_size(&command->alp_command_fifo), &command->tag_id);
+        if(command->respond_when_completed || ((command->origin_itf_id == ALP_ITF_ID_HOST) && (command->tag_id != 0))) {
+            // report it later, the caller does not expect its callback before this function returns
+            alp_interface_status_t empty_itf_status = { .itf_id = command->origin_itf_id, .len = 0 };
+            complete_command(command, ALP_STATUS_PARSING_FAILED, &empty_itf_status);
+        } else
+            free_command(command);
         return false;
     }
     DPRINT("This ALP command will initiate a response containing <%d> bytes\n", expected_response_length);

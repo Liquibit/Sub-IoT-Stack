@@ -41,6 +41,10 @@
 
 alp_interface_t* interfaces[MODULE_ALP_INTERFACE_CNT];
 
+// used to parse a command in advance, statically allocated to prevent runtime stackoverflows
+static alp_command_t command_copy;
+static alp_action_t parsed_action;
+
 alp_status_codes_t alp_register_interface(alp_interface_t* itf)
 {
   for(uint8_t i=0; i < MODULE_ALP_INTERFACE_CNT; i++) {
@@ -169,6 +173,11 @@ bool alp_append_forward_action(alp_command_t* command, alp_interface_config_t* i
 
 bool alp_append_return_file_data_action(alp_command_t* command, uint8_t file_id, uint32_t offset, uint32_t length, uint8_t* data) {
     fifo_t* cmd_fifo = &command->alp_command_fifo;
+    // all or nothing: a receiver takes what follows a header without its data for the data
+    uint32_t free_size = cmd_fifo->max_size - fifo_get_size(cmd_fifo);
+    if(length > free_size || 2 + alp_length_operand_coded_length(offset) + alp_length_operand_coded_length(length) + length > free_size)
+        return false;
+
     int rc;
     rc = fifo_put_byte(cmd_fifo, ALP_OP_RETURN_FILE_DATA);
     rc += fifo_put_byte(cmd_fifo, file_id);
@@ -479,10 +488,23 @@ bool alp_parse_action(alp_command_t* command, alp_action_t* action)
     return succeeded;
 }
 
+bool alp_find_tag_request(uint8_t* alp_command, uint8_t length, uint8_t* tag_id)
+{
+    bool respond_when_completed = false;
+    fifo_init_filled(&command_copy.alp_command_fifo, alp_command, length, ALP_PAYLOAD_MAX_SIZE);
+    while(fifo_get_size(&command_copy.alp_command_fifo) > 0 && alp_parse_action(&command_copy, &parsed_action)) {
+        if(parsed_action.ctrl.operation == ALP_OP_REQUEST_TAG) {
+            *tag_id = parsed_action.tag_id_operand.tag_id;
+            respond_when_completed = parsed_action.ctrl.b7;
+        } else if(parsed_action.ctrl.operation == ALP_OP_FORWARD || parsed_action.ctrl.operation == ALP_OP_INDIRECT_FORWARD)
+            break; // the other actions, and their tag, are for another device
+    }
+    return respond_when_completed;
+}
+
 int alp_get_expected_response_length(alp_command_t* command)
 {
     uint8_t expected_response_length = 0;
-    static alp_command_t command_copy;
     memcpy(&command_copy, command, sizeof(alp_command_t)); // use a copy, so we don't pop from the original command
     fifo_t* command_copy_fifo = &command_copy.alp_command_fifo;
     error_t e = 0;
@@ -522,9 +544,8 @@ int alp_get_expected_response_length(alp_command_t* command)
             e += !alp_parse_length_operand(command_copy_fifo, &data_len);
             e += fifo_skip(command_copy_fifo, data_len);
             break;
-        case ALP_OP_FORWARD:;
-            static alp_action_t action;
-            e += !parse_op_forward(&command_copy, &action);
+        case ALP_OP_FORWARD:
+            e += !parse_op_forward(&command_copy, &parsed_action);
             break;
         case ALP_OP_INDIRECT_FORWARD:;
             e += fifo_skip(command_copy_fifo, 1); // skip interface file id

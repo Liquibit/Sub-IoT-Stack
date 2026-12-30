@@ -29,10 +29,19 @@
 #ifndef SERIAL_INTERFACE_H
 #define SERIAL_INTERFACE_H
 
+#include "stdbool.h"
+#include "stdint.h"
+
 ///
 /// \brief Register serial interface in ALP
 ///
 void serial_interface_register();
+
+///
+/// \brief Check if this number of responses, of this length together, can be sent now. If not, a single one can once the
+/// data before it is sent
+///
+bool serial_interface_has_room(uint8_t count, uint16_t length);
 
 #endif // SERIAL_INTERFACE_H
 

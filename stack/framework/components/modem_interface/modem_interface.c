@@ -619,8 +619,8 @@ static void process_rx_fifo(void *arg)
     else if (header[SERIAL_FRAME_TYPE]==SERIAL_MESSAGE_TYPE_PING_REQUEST)
     {
 #ifdef MODULE_ALP
-      // free all alp commands
-      alp_layer_free_commands();
+      // free all alp commands, the application does not know about the ping
+      alp_layer_abort_commands();
 #endif
       uint8_t ping_reply[1]={0x02};
       modem_interface_transfer_bytes(ping_reply,1,SERIAL_MESSAGE_TYPE_PING_RESPONSE);

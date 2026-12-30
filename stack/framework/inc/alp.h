@@ -316,6 +316,7 @@ typedef struct alp_command {
     bool is_queued; // waiting to be processed
     bool is_forward_completed; // the interface is done with this command, only the result has to be reported
     bool is_waiting_for_tag; // forwarded over an interface without transactions, which may never answer
+    bool is_serial_copy; // processed already, this copy for the serial host waits until there is room for it
     bool has_request; // this is a response to `request`, which is NULL when that command is freed already
     struct alp_command* request;
     timer_tick_t forward_time;
@@ -339,6 +340,12 @@ typedef struct alp_command {
 } alp_command_t;
 
 int alp_get_expected_response_length(alp_command_t* command);
+
+/*!
+ * \brief Finds the tag of a command which cannot be processed, as far as it can be parsed
+ * \return true when the command requests a response with this tag
+ */
+bool alp_find_tag_request(uint8_t* alp_command, uint8_t length, uint8_t* tag_id);
 
 alp_status_codes_t alp_register_interface(alp_interface_t* itf);
 bool alp_append_tag_request_action(alp_command_t* command, uint8_t tag_id, bool eop);

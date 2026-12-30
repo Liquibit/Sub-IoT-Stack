@@ -25,7 +25,6 @@
 
 #define ALP_CMD_MAX_SIZE 0xFF
 
-#include "hwatomic.h"
 #include "hwsystem.h"
 #include "types.h"
 #include "string.h"
@@ -60,23 +59,36 @@ static alp_interface_status_t serial_itf_status = {
     .len = 0
 };
 
+// End a command which is not processed: the host waits for this when it requested a response
+static void reject_command(uint8_t alp_command_len)
+{
+    uint8_t response[2] = { ALP_OP_RESPONSE_TAG | (1 << 7) | (1 << 6) }; // completed, with an error
+    if(alp_find_tag_request(alp_command, alp_command_len, &response[1]))
+        modem_interface_transfer_bytes(response, sizeof(response), SERIAL_MESSAGE_TYPE_ALP_DATA);
+}
+
 static void serial_interface_cmd_handler(fifo_t* cmd_fifo)
 {
     error_t err;
     uint8_t alp_command_len=fifo_get_size(cmd_fifo);
-    start_atomic();
+    // cmd_fifo is not shared with the UART interrupt, which must not wait for this copy
     err = fifo_pop(cmd_fifo, alp_command, alp_command_len); assert(err == SUCCESS); // pop full ALP command
-    end_atomic();
 
     alp_command_t* command = alp_layer_command_alloc(false, false);
     if (command == NULL) {
         log_print_error_string("serial command dropped, no ALP command available");
+        reject_command(alp_command_len);
         return;
     }
 
     command->origin_itf_id = ALP_ITF_ID_SERIAL;
-    alp_append_interface_status(command, &serial_itf_status);
-    fifo_put(&command->alp_command_fifo, alp_command, alp_command_len);
+    if (!alp_append_interface_status(command, &serial_itf_status)
+        || (fifo_put(&command->alp_command_fifo, alp_command, alp_command_len) != SUCCESS)) {
+        log_print_error_string("serial command dropped, %i bytes do not fit in an ALP command", alp_command_len);
+        alp_layer_command_free(command);
+        reject_command(alp_command_len);
+        return;
+    }
     // alp_layer_process(command->alp_command, fifo_get_size(&command->alp_command_fifo));
     alp_layer_process(command);
 }
@@ -101,6 +113,11 @@ void serial_interface_register() {
 #endif
 
     modem_interface_register_handler(&serial_interface_cmd_handler, SERIAL_MESSAGE_TYPE_ALP_DATA);
+}
+
+bool serial_interface_has_room(uint8_t count, uint16_t length)
+{
+    return modem_interface_has_room(count, length);
 }
 
 static error_t serial_interface_send(uint8_t* payload, uint8_t payload_length,

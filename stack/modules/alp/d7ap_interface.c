@@ -122,8 +122,12 @@ static bool command_from_d7ap(uint8_t* payload, uint8_t len, d7ap_session_result
     
     command->origin_itf_id = ALP_ITF_ID_D7ASP;
     command->respond_when_completed = response_expected;
-    alp_append_interface_status(command, &d7_status);
-    fifo_put(&command->alp_command_fifo, payload, len);
+    if (!alp_append_interface_status(command, &d7_status)
+        || (fifo_put(&command->alp_command_fifo, payload, len) != SUCCESS)) {
+        log_print_error_string("D7AP command dropped, %i bytes do not fit in an ALP command", len);
+        alp_layer_command_free(command);
+        return true; // not acknowledged either, see above
+    }
     //return alp_layer_process(command->alp_command, fifo_get_size((&command->alp_command_fifo)));
     return alp_layer_process(command);
 }

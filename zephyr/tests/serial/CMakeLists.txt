@@ -7,6 +7,10 @@ project(sub_iot_serial)
 
 if(TEST_NO_UART)
   target_sources(app PRIVATE src/test_no_uart.c)
+elseif(TEST_ALP)
+  target_sources(app PRIVATE src/test_alp.c src/copy_lock.c)
+  # Internal interface of the physical layer
+  target_include_directories(app PRIVATE ${ZEPHYR_SUB_IOT_MODULE_DIR}/stack/modules/d7ap)
 else()
   target_sources(app PRIVATE src/main.c src/copy_lock.c)
 endif()

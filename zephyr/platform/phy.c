@@ -1817,6 +1817,12 @@ static void cw_handler(struct k_work *work)
 		return;
 	}
 
+	/* A chunk blocks the stack, and an answer on the serial port takes many tasks */
+	if (sub_iot_sched_busy()) {
+		(void)k_work_submit_to_queue(&sub_iot_work_q, work);
+		return;
+	}
+
 	if (!cw.forever) {
 		chunk = MIN(chunk, cw.remaining_s);
 	}

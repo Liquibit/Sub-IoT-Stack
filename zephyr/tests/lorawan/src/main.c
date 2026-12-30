@@ -44,6 +44,11 @@
 /* Not the ID of an ALP interface */
 #define UNKNOWN_ITF_ID 0x05U
 
+/* Interface of this test, with an interface file: its ID and two bytes of configuration */
+#define FAKE_ITF_ID            0x04U
+#define FAKE_INTERFACE_FILE_ID 0x45U
+#define FAKE_CONFIG_FILE_SIZE  3U
+
 struct cmd_completion {
 	uint8_t tag_id;
 	bool success;
@@ -117,7 +122,7 @@ static void uplink_sent(uint8_t port, uint8_t len, const uint8_t *data)
 
 	if (hold_uplink) {
 		hold_uplink = false;
-		(void)k_sem_take(&uplink_release, TIMEOUT);
+		(void)k_sem_take(&uplink_release, K_FOREVER);
 	}
 
 	if (downlink_on_uplink) {
@@ -500,10 +505,253 @@ ZTEST(sub_iot_lorawan, test_restart_during_uplink)
 	send_and_check_uplink();
 }
 
+/* An interface of which the start fails until told otherwise */
+static int fake_init_result;
+static int fake_init_count;
+static int fake_send_count;
+static bool fake_running;
+static uint8_t fake_config[2];
+
+static error_t fake_init(void)
+{
+	fake_init_count++;
+	fake_running = (fake_init_result == 0);
+
+	return fake_init_result;
+}
+
+static void fake_deinit(void)
+{
+	fake_running = false;
+}
+
+static error_t fake_send(uint8_t *data, uint8_t len, uint8_t expected_response_len,
+			 uint16_t *trans_id, alp_interface_config_t *config)
+{
+	ARG_UNUSED(data);
+	ARG_UNUSED(len);
+	ARG_UNUSED(expected_response_len);
+
+	/* Nothing to wait for: the command completes when it is sent */
+	*trans_id = 0;
+	fake_send_count++;
+	if (config != NULL) {
+		memcpy(fake_config, config->itf_config, sizeof(fake_config));
+	}
+
+	return 0;
+}
+
+static alp_interface_t fake_interface = {
+	.itf_id = FAKE_ITF_ID,
+	.itf_cfg_len = sizeof(fake_config),
+	.init = fake_init,
+	.deinit = fake_deinit,
+	.send_command = fake_send,
+	.unique = true,
+};
+
+static int register_fake_interface(void *arg)
+{
+	ARG_UNUSED(arg);
+	alp_layer_register_interface(&fake_interface);
+
+	return 0;
+}
+
+/* Process an ALP command of the application */
+struct raw_command {
+	const uint8_t *data;
+	uint8_t len;
+	bool with_tag;
+	uint8_t tag_id;
+};
+
+static int process_raw_command(void *arg)
+{
+	struct raw_command *raw = arg;
+	alp_command_t *command = alp_layer_command_alloc(raw->with_tag, true);
+
+	if (command == NULL) {
+		return -ENOMEM;
+	}
+
+	raw->tag_id = command->tag_id;
+	if (fifo_put(&command->alp_command_fifo, (uint8_t *)raw->data, raw->len) != SUCCESS) {
+		alp_layer_command_free(command);
+		return -ENOSPC;
+	}
+
+	(void)alp_layer_process(command);
+
+	return 0;
+}
+
+static void check_command_fails(const uint8_t *data, uint8_t len)
+{
+	struct raw_command raw = {.data = data, .len = len, .with_tag = true};
+	struct cmd_completion completion;
+
+	run_on_stack(process_raw_command, &raw);
+	completion = wait_completion();
+	zassert_equal(completion.tag_id, raw.tag_id);
+	zassert_false(completion.success);
+}
+
+/* The application is told about a command which fails before it is forwarded, it may wait for it */
+ZTEST(sub_iot_lorawan, test_invalid_command_completes)
+{
+	/* More data announced than present */
+	static const uint8_t truncated[] = {ALP_OP_WRITE_FILE_DATA, DATA_FILE_ID, 0, 10, 1};
+	/* Forward to the configuration in a file which does not exist */
+	static const uint8_t no_file[] = {ALP_OP_INDIRECT_FORWARD, 0xEEU, ALP_OP_READ_FILE_DATA,
+					  D7A_FILE_UID_FILE_ID, 0, 1};
+
+	check_command_fails(truncated, sizeof(truncated));
+	check_command_fails(no_file, sizeof(no_file));
+	send_and_check_uplink();
+}
+
+static int write_control_action(void *arg)
+{
+	return d7ap_fs_write_file(USER_FILE_ALP_CTRL_FILE_ID, 0, arg, 1, ROOT_AUTH);
+}
+
+static int read_control_file(void *arg)
+{
+	uint32_t length = USER_FILE_ALP_CTRL_SIZE;
+
+	return d7ap_fs_read_file(USER_FILE_ALP_CTRL_FILE_ID, 0, arg, &length, ROOT_AUTH);
+}
+
+/* A failed start is not final: the next command starts the interface */
+ZTEST(sub_iot_lorawan, test_interface_start_failure)
+{
+	static const uint8_t forward[] = {ALP_OP_FORWARD, FAKE_ITF_ID, 1, 2, ALP_OP_READ_FILE_DATA,
+					  D7A_FILE_UID_FILE_ID, 0, 1};
+	struct raw_command raw = {.data = forward, .len = sizeof(forward)};
+	uint8_t start[USER_FILE_ALP_CTRL_SIZE] = {ITF_START, FAKE_ITF_ID};
+	uint8_t control[USER_FILE_ALP_CTRL_SIZE];
+	struct cmd_completion completion;
+
+	fake_init_result = -EIO;
+	fake_init_count = 0;
+	fake_send_count = 0;
+
+	/* Selected by the control file, as at boot */
+	run_on_stack(control_interface, start);
+	zassert_equal(fake_init_count, 1);
+
+	/* Nothing is sent over an interface which did not start */
+	check_command_fails(forward, sizeof(forward));
+	zassert_equal(fake_init_count, 2);
+	zassert_equal(fake_send_count, 0);
+
+	fake_init_result = 0;
+	run_on_stack(process_raw_command, &raw);
+	completion = wait_completion();
+	zassert_true(completion.success);
+	zassert_equal(fake_init_count, 3);
+	zassert_equal(fake_send_count, 1);
+	zassert_true(fake_running);
+	run_on_stack(read_control_file, control);
+	zassert_mem_equal(control, start, sizeof(control));
+
+	join_network();
+	zassert_false(fake_running);
+	send_and_check_uplink();
+}
+
+static int restart_interface(void *arg)
+{
+	ARG_UNUSED(arg);
+	alp_layer_restart_interface();
+
+	return 0;
+}
+
+/* A restart does not write the control file, and leaves an interface alone which was stopped */
+ZTEST(sub_iot_lorawan, test_interface_restart)
+{
+	uint8_t start[USER_FILE_ALP_CTRL_SIZE] = {ITF_START, FAKE_ITF_ID};
+	uint8_t stop = ITF_STOP;
+	uint8_t control[USER_FILE_ALP_CTRL_SIZE];
+
+	fake_init_result = 0;
+	fake_init_count = 0;
+	run_on_stack(control_interface, start);
+	run_on_stack(restart_interface, NULL);
+	zassert_equal(fake_init_count, 2);
+	zassert_true(fake_running);
+
+	run_on_stack(write_control_action, &stop);
+	zassert_false(fake_running);
+	run_on_stack(restart_interface, NULL);
+	zassert_false(fake_running);
+	zassert_equal(fake_init_count, 2);
+	run_on_stack(read_control_file, control);
+	zassert_equal(control[0], ITF_STOP);
+
+	/* An interface which does not exist does not stop the one which runs */
+	run_on_stack(control_interface, start);
+	start[1] = UNKNOWN_ITF_ID;
+	run_on_stack(control_interface, start);
+	zassert_true(fake_running);
+
+	join_network();
+}
+
+static int create_fake_interface_file(void *arg)
+{
+	d7ap_fs_file_header_t header = {
+		.file_permissions = {.user_read = true, .user_write = true},
+		.file_properties.storage_class = FS_STORAGE_PERMANENT,
+		.length = FAKE_CONFIG_FILE_SIZE,
+		.allocated_length = FAKE_CONFIG_FILE_SIZE,
+	};
+
+	return d7ap_fs_init_file(FAKE_INTERFACE_FILE_ID, &header, arg);
+}
+
+static int write_fake_interface_file(void *arg)
+{
+	return d7ap_fs_write_file(FAKE_INTERFACE_FILE_ID, 0, arg, FAKE_CONFIG_FILE_SIZE, ROOT_AUTH);
+}
+
+/* A change of an interface file is used by the next indirect forward, also of its interface */
+ZTEST(sub_iot_lorawan, test_interface_file_change)
+{
+	static const uint8_t forward[] = {ALP_OP_INDIRECT_FORWARD, FAKE_INTERFACE_FILE_ID,
+					  ALP_OP_READ_FILE_DATA, D7A_FILE_UID_FILE_ID, 0, 1};
+	struct raw_command raw = {.data = forward, .len = sizeof(forward)};
+	uint8_t config[FAKE_CONFIG_FILE_SIZE] = {UNKNOWN_ITF_ID, 1, 2};
+
+	fake_init_result = 0;
+	fake_send_count = 0;
+	run_on_stack(create_fake_interface_file, config);
+	check_command_fails(forward, sizeof(forward));
+
+	config[0] = FAKE_ITF_ID;
+	run_on_stack(write_fake_interface_file, config);
+	run_on_stack(process_raw_command, &raw);
+	zassert_true(wait_completion().success);
+	zassert_equal(fake_send_count, 1);
+	zassert_mem_equal(fake_config, &config[1], sizeof(fake_config));
+
+	config[1] = 3;
+	run_on_stack(write_fake_interface_file, config);
+	run_on_stack(process_raw_command, &raw);
+	zassert_true(wait_completion().success);
+	zassert_mem_equal(fake_config, &config[1], sizeof(fake_config));
+
+	join_network();
+}
+
 static void *lorawan_setup(void)
 {
 	zassert_ok(k_sem_take(&stack_ready, K_SECONDS(10)), "Stack not started");
 	lorawan_emul_register_uplink_callback(uplink_sent);
+	run_on_stack(register_fake_interface, NULL);
 
 	join_network();
 
