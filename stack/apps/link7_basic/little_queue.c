@@ -49,6 +49,8 @@
 #define FRAMEWORK_LITTLE_QUEUE_LOG 1
 #define MAX_FILE_SIZE 100
 #define MAX_RETRY_ATTEMPTS 5
+// delay before another attempt when a file could not be handed over, for example because no ALP command is free
+#define NOT_SENT_DELAY TIMER_TICKS_PER_SEC
 
 #ifdef FRAMEWORK_LITTLE_QUEUE_LOG
 #include "log.h"
@@ -112,19 +114,23 @@ static void queue_transmit_files()
     // for now, we always send files with offset 0
     ret = transmit_file(file_id, 0, file_size, file_buffer);
     DPRINT_DATA(file_buffer, file_size);
-    if (ret != SUCCESS)
+    if (ret != SUCCESS) {
         log_print_string("could not send file to network manager");
+        // no transmission, so nothing completes and starts the next one
+        timer_post_task_delay(&queue_transmit_files, NOT_SENT_DELAY);
+    }
 }
 
 void queue_add_file(uint8_t* file_content, uint8_t file_size, uint8_t file_id)
 {
-    error_t ret = fifo_put(&file_fifo, file_content, file_size);
-
-    if (ret != SUCCESS)
+    // both or none: a file without its size and id would shift all later ones
+    if (file_size > MAX_FILE_SIZE || (size_t)fifo_get_size(&file_fifo) + file_size > sizeof(file_fifo_buffer)
+        || (size_t)fifo_get_size(&file_size_and_id_fifo) + 2 > sizeof(file_size_and_id_fifo_buffer))
         log_print_error_string("queue was full. Message not added"); // TODO replace last element with this one
     else {
-        ret = fifo_put(&file_size_and_id_fifo, &file_size, 1);
-        ret = fifo_put(&file_size_and_id_fifo, &file_id, 1);
+        fifo_put(&file_fifo, file_content, file_size);
+        fifo_put(&file_size_and_id_fifo, &file_size, 1);
+        fifo_put(&file_size_and_id_fifo, &file_id, 1);
     }
 
     if (get_network_manager_state() == NETWORK_MANAGER_READY && !timer_is_task_scheduled(&queue_transmit_files))
