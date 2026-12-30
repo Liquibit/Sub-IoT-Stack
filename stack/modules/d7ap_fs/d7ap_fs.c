@@ -453,11 +453,13 @@ int d7ap_fs_read_access_class(uint8_t access_class_index, dae_access_profile_t *
   if(!is_file_defined(D7A_FILE_ACCESS_PROFILE_ID + access_class_index))
     return -ENOENT;
   int result = d7ap_fs_read_file(D7A_FILE_ACCESS_PROFILE_ID + access_class_index, 0, (uint8_t*)access_class, &length, ROOT_AUTH);
+  if(result != 0)
+    return result; // do not swap the bytes of what the caller had
   for(int i=0; i<SUBBANDS_NB; i++) {
     access_class->subbands[i].channel_index_start = __builtin_bswap16(access_class->subbands[i].channel_index_start);
     access_class->subbands[i].channel_index_end = __builtin_bswap16(access_class->subbands[i].channel_index_end);
   }
-  return result;
+  return 0;
 }
 
 int d7ap_fs_write_access_class(uint8_t access_class_index, dae_access_profile_t* access_class)
@@ -477,7 +479,7 @@ int d7ap_fs_write_access_class(uint8_t access_class_index, dae_access_profile_t*
 
 uint8_t d7ap_fs_read_dll_conf_active_access_class()
 {
-  uint8_t access_class;
+  uint8_t access_class = 0; // selects no subprofile, for when the file cannot be read
   uint32_t length = 1;
   d7ap_fs_read_file(D7A_FILE_DLL_CONF_FILE_ID, 0, &access_class, &length, ROOT_AUTH);
   return access_class;
@@ -492,7 +494,8 @@ uint32_t d7ap_fs_get_file_length(uint8_t file_id)
 {
   d7ap_fs_file_header_t header;
 
-  d7ap_fs_read_file_header(file_id, &header);
+  if(d7ap_fs_read_file_header(file_id, &header) != 0)
+    return 0;
   return header.length;
 }
 

@@ -25,6 +25,7 @@
  * \author	philippe.nunes@cortus.com
  */
 
+#include <stddef.h>
 #include <string.h>
 
 #include "framework_defs.h"
@@ -106,6 +107,17 @@ void fs_init()
     DPRINT("fs_init OK");
 }
 
+// New files come behind the last one. The files are contiguous, unless the header of one of them is damaged.
+static void _fs_reserve_file_data(const fs_file_t* file)
+{
+    blockdevice_t* file_bd = bd[file->blockdevice_index];
+    if(file_bd != NULL && (file->length > file_bd->size || file->addr > file_bd->size - file->length))
+        return; // damaged header: the file can not be used
+
+    if(file->addr + file->length > bd_data_offset[file->blockdevice_index])
+        bd_data_offset[file->blockdevice_index] = file->addr + file->length;
+}
+
 int _fs_init()
 {
     uint8_t expected_magic_number[FS_MAGIC_NUMBER_SIZE] = FS_MAGIC_NUMBER;
@@ -137,13 +149,17 @@ int _fs_init()
         files[file_id].length = __builtin_bswap32(files[file_id].length);
 #endif
 
+        // a damaged header, which would index outside the arrays of the block devices
+        if(files[file_id].blockdevice_index >= FRAMEWORK_FS_BLOCKDEVICES_COUNT)
+            memset(&files[file_id], 0, sizeof(files[file_id]));
+
         DPRINT("File %i, bd %i, len %i, addr %i", file_id, files[file_id].blockdevice_index, files[file_id].length, files[file_id].addr);
         if(_is_file_defined(file_id))
         {
             if (files[file_id].blockdevice_index == FS_BLOCKDEVICE_TYPE_VOLATILE)
                 DPRINT("volatile file (%i) will not be initialized", file_id);
             else
-                bd_data_offset[files[file_id].blockdevice_index] += files[file_id].length;
+                _fs_reserve_file_data(&files[file_id]);
         }
     }
     
@@ -176,6 +192,28 @@ static int _fs_verify_magic(uint8_t* expected_magic_number)
 }
 
 
+// A file with length 0 is not defined: the length is written last, so an interrupted write leaves no file with a wrong
+// address. Only the last byte of the length differs from 0 for a file of less than 256 bytes.
+static error_t _fs_write_file_header(uint8_t file_id, const fs_file_t* file)
+{
+    fs_file_t header = *file;
+    uint32_t address = _get_file_header_address(file_id);
+
+#if __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
+    // FS headers are stored in big endian
+    header.length = __builtin_bswap32(header.length);
+    header.addr = __builtin_bswap32(header.addr);
+#endif
+
+    uint32_t length = header.length;
+    header.length = 0;
+    error_t err = blockdevice_program(bd[FS_BLOCKDEVICE_TYPE_METADATA], (uint8_t*)&header, address, FS_FILE_HEADER_SIZE);
+    if(err != SUCCESS)
+        return err;
+
+    return blockdevice_program(bd[FS_BLOCKDEVICE_TYPE_METADATA], (uint8_t*)&length, address + offsetof(fs_file_t, length), sizeof(length));
+}
+
 int _fs_create_file(uint8_t file_id, fs_blockdevice_types_t bd_type, const uint8_t* initial_data, uint32_t initial_data_length, uint32_t length)
 {
     if(file_id >= FRAMEWORK_FS_FILE_COUNT)
@@ -189,34 +227,13 @@ int _fs_create_file(uint8_t file_id, fs_blockdevice_types_t bd_type, const uint8
         return -ENOMEM;
     }
 
-    // update file caching for stat lookup
-    files[file_id].blockdevice_index = (uint8_t)bd_type;
-    files[file_id].length = length;
-
-    if (bd_type == FS_BLOCKDEVICE_TYPE_VOLATILE)
-    {
-        files[file_id].addr = bd_data_offset[bd_type];
-        bd_data_offset[bd_type] += length;        
-    }
-    else
-    {
-        files[file_id].addr = bd_data_offset[bd_type];
-
-#if __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
-        fs_file_t file_header_big_endian;
-        memcpy(&file_header_big_endian, (void*)&files[file_id], sizeof (fs_file_t));
-        file_header_big_endian.length = __builtin_bswap32(file_header_big_endian.length);
-        file_header_big_endian.addr = __builtin_bswap32(file_header_big_endian.addr);
-        blockdevice_program(bd[FS_BLOCKDEVICE_TYPE_METADATA], (uint8_t*)&file_header_big_endian, _get_file_header_address(file_id), FS_FILE_HEADER_SIZE);
-#else
-        blockdevice_program(bd[FS_BLOCKDEVICE_TYPE_METADATA], (uint8_t*)&files[file_id], _get_file_header_address(file_id), FS_FILE_HEADER_SIZE);
-#endif
-
-        bd_data_offset[bd_type] += length;
-    }
+    // The file does not exist until its header is written, after its content: when this is interrupted by a reset or
+    // fails, no trace is left and the file can be created again.
+    fs_file_t file = { .blockdevice_index = (uint8_t)bd_type, .length = length, .addr = bd_data_offset[bd_type] };
+    error_t err;
 
     if(initial_data != NULL) {
-        uint32_t current_address = files[file_id].addr;
+        uint32_t current_address = file.addr;
         uint32_t remaining_length = initial_data_length;
         uint8_t* current_data = (uint8_t*)initial_data;
         do {
@@ -224,15 +241,15 @@ int _fs_create_file(uint8_t file_id, fs_blockdevice_types_t bd_type, const uint8
             if((remaining_length <= bd[bd_type]->driver->write_block_size) && ((bd[bd_type]->driver->write_block_size == UINT32_MAX) || ((current_address & (0xFFFFFFFF - (bd[bd_type]->driver->write_block_size - 1))) == ((current_address + remaining_length) & (0xFFFFFFFF - (bd[bd_type]->driver->write_block_size - 1)))))) {
                 DPRINT("program remaining length of %i", remaining_length);
 
-                blockdevice_program(bd[bd_type], current_data, current_address, remaining_length);
+                err = blockdevice_program(bd[bd_type], current_data, current_address, remaining_length);
                 remaining_length = 0;
             /* else if this is the starting block, only write untill the end of the first write_block */
-            } else if(current_address == files[file_id].addr) {
+            } else if(current_address == file.addr) {
                 remaining_length -= bd[bd_type]->driver->write_block_size - (current_address & (bd[bd_type]->driver->write_block_size - 1));
 
                 DPRINT("program initial length of %i - %i = %i at address %i", initial_data_length, remaining_length, initial_data_length - remaining_length, current_address);
 
-                blockdevice_program(bd[bd_type], current_data, current_address, initial_data_length - remaining_length);
+                err = blockdevice_program(bd[bd_type], current_data, current_address, initial_data_length - remaining_length);
                 current_data += initial_data_length - remaining_length;
                 current_address += initial_data_length - remaining_length;
             /* else this is a block in between, just program the maximum amount of block size */
@@ -240,10 +257,13 @@ int _fs_create_file(uint8_t file_id, fs_blockdevice_types_t bd_type, const uint8
                 DPRINT("program write block size of %lu while remaining_length is %i at address %i", (uint32_t)bd[bd_type]->driver->write_block_size, remaining_length, current_address);
 
                 remaining_length -= bd[bd_type]->driver->write_block_size;
-                blockdevice_program(bd[bd_type], current_data, current_address, bd[bd_type]->driver->write_block_size);
+                err = blockdevice_program(bd[bd_type], current_data, current_address, bd[bd_type]->driver->write_block_size);
                 current_data += bd[bd_type]->driver->write_block_size;
                 current_address += bd[bd_type]->driver->write_block_size;
             }
+
+            if(err != SUCCESS)
+                return err;
         } while (remaining_length > 0);
     } else {
         // do not use variable length array to limit stack usage, do in chunks instead
@@ -252,13 +272,29 @@ int _fs_create_file(uint8_t file_id, fs_blockdevice_types_t bd_type, const uint8
         uint32_t remaining_length = length;
         int i = 0;
         while(remaining_length > 64) {
-          blockdevice_program(bd[bd_type], default_data, files[file_id].addr + (i * 64), 64);
+          err = blockdevice_program(bd[bd_type], default_data, file.addr + (i * 64), 64);
+          if(err != SUCCESS)
+              return err;
+
           remaining_length -= 64;
           i++;
         }
 
-        blockdevice_program(bd[bd_type], default_data, files[file_id].addr  + (i * 64), remaining_length);
+        err = blockdevice_program(bd[bd_type], default_data, file.addr + (i * 64), remaining_length);
+        if(err != SUCCESS)
+            return err;
     }
+
+    if(bd_type != FS_BLOCKDEVICE_TYPE_VOLATILE)
+    {
+        err = _fs_write_file_header(file_id, &file);
+        if(err != SUCCESS)
+            return err;
+    }
+
+    // update file caching for stat lookup
+    files[file_id] = file;
+    bd_data_offset[bd_type] += length;
 
     DPRINT("fs init file(file_id %d, bd_type %d, addr %i, length %d)\n",file_id, bd_type, files[file_id].addr, length);
     return 0;
@@ -301,7 +337,10 @@ int fs_write_file(uint8_t file_id, uint32_t offset, const uint8_t* buffer, uint3
         uint32_t bytes_until_end_of_block = bd[bd_type]->driver->write_block_size - ((current_address + bd[bd_type]->offset) % bd[bd_type]->driver->write_block_size);
         uint32_t bytes_to_program = remaining_length > bytes_until_end_of_block ? bytes_until_end_of_block : remaining_length;
         DPRINT("Programming %i bytes", bytes_to_program);
-        blockdevice_program(bd[bd_type], current_data, current_address, bytes_to_program);
+        error_t err = blockdevice_program(bd[bd_type], current_data, current_address, bytes_to_program);
+        if(err != SUCCESS)
+            return err;
+
         remaining_length -= bytes_to_program;
         current_data += bytes_to_program;
         current_address += bytes_to_program;
