@@ -40,6 +40,9 @@ LOG_MODULE_REGISTER(sensor_push, LOG_LEVEL_INF);
 /* LoRaWAN application port of the measurements */
 #define LORAWAN_PORT 2
 
+/* A push completes well within this time, also one that joins the network with many attempts */
+#define PUSH_TIMEOUT_S 1800
+
 /* Keys of the device in the network server, the device EUI is the UID of the device */
 #define LORAWAN_JOIN_EUI {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
 #define LORAWAN_APP_KEY                                                                            \
@@ -48,11 +51,15 @@ LOG_MODULE_REGISTER(sensor_push, LOG_LEVEL_INF);
 #else
 /* Access class 0x01 of the default file system is a continuous foreground scan */
 #define GATEWAY_ACCESS_CLASS 0x01
+
+/* A push completes well within this time */
+#define PUSH_TIMEOUT_S 120
 #endif
 
 #define ITF_NAME (IS_ENABLED(CONFIG_SUB_IOT_LORAWAN) ? "LoRaWAN" : "DASH7")
 
 #define PUSH_INTERVAL_TICKS (CONFIG_SAMPLE_SENSOR_PUSH_INTERVAL * TIMER_TICKS_PER_SEC)
+#define PUSH_TIMEOUT_TICKS  (PUSH_TIMEOUT_S * TIMER_TICKS_PER_SEC)
 
 static int16_t read_measurement(void)
 {
@@ -101,6 +108,12 @@ static void push_measurement(void *arg)
 	alp_command_t *command;
 
 	ARG_UNUSED(arg);
+
+	/*
+	 * The end of this push schedules the next one sooner, see command_completed(). The sensor
+	 * must not stop for ever should that end get lost.
+	 */
+	(void)timer_post_task_delay(&push_measurement, PUSH_INTERVAL_TICKS + PUSH_TIMEOUT_TICKS);
 
 	sys_put_be16((uint16_t)measurement, data);
 

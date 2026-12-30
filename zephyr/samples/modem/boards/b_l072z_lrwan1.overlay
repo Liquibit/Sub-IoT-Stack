@@ -4,6 +4,10 @@
  */
 
 / {
+	aliases {
+		watchdog0 = &iwdg;
+	};
+
 	chosen {
 		zephyr,sub-iot-uart = &usart1;
 		zephyr,sub-iot-eeprom = &eeprom;
@@ -13,6 +17,10 @@
 &usart1 {
 	status = "okay";
 	current-speed = <115200>;
+};
+
+&iwdg {
+	status = "okay";
 };
 
 /*

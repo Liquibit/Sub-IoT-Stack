@@ -13,8 +13,12 @@ the DASH7 network on the same interface. The command frames use the Sub-IoT seri
 protocol, which is supported by the `pyd7a`_ Python library.
 
 The file system of the modem is kept in the EEPROM selected by the ``zephyr,sub-iot-eeprom`` chosen
-node. Without this node, as on the ``lora_e5_dev_board``, it is kept in RAM and is reset to its
-default content at each boot.
+node, or in flash, in the partition selected by the ``zephyr,sub-iot-storage-partition`` chosen node,
+as on the ``lora_e5_dev_board``. On that board, the CPU stops while a flash page is erased, for about
+22 ms, and a command that the host sends at that moment can get lost.
+
+A host should repeat a command that is not answered, and send a frame without pauses: the modem drops
+a frame of which the next byte does not come within 1 to 2 seconds.
 
 Requirements
 ************

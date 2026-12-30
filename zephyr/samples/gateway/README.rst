@@ -31,8 +31,9 @@ Building and Running
    west flash
 
 On the ``lora_e5_dev_board``, the UART to the host is the USB-C port, and the console is LPUART1, on
-pins PC1 (TX) and PC0 (RX). The board has no EEPROM: the file system is kept in RAM and is reset to
-its default content at each boot.
+pins PC1 (TX) and PC0 (RX). The board has no EEPROM: the file system is stored in the last 16 KiB of
+the flash. The CPU stops while a flash page is erased, for about 22 ms, and a command that the host
+sends at that moment can get lost: a host should repeat a command that is not answered.
 
 Several ``native_sim`` instances share a simulated radio channel when they are started with the same
 ``--sx127x-air-nodes`` option, each with its own ``--sx127x-air-id``, EEPROM file and entropy

@@ -12,6 +12,7 @@
 	chosen {
 		zephyr,console = &lpuart1;
 		zephyr,shell-uart = &lpuart1;
+		zephyr,sub-iot-storage-partition = &storage_partition;
 		zephyr,sub-iot-uart = &usart1;
 	};
 };

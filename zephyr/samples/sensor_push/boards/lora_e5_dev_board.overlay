@@ -3,6 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+/ {
+	chosen {
+		zephyr,sub-iot-storage-partition = &storage_partition;
+	};
+};
+
 /*
  * The sample uses nothing on the switched 3.3 V and 5 V rails: leave them off,
  * and keep the pins that lead to the parts on the 3.3 V rail from feeding it.

@@ -165,10 +165,14 @@ detectors, receiver bandwidths and transmit gain offset come from the factory se
   FEC. A background scan that starts within a frame needs the whole next one, which a flood of
   Sub-IoT can lack at its end: a device whose scan falls there misses the request. The TCXO start-up
   time of the receivers is not included.
-* The DLL status file, stored in EEPROM once every 100 scans, is written after the receiver is
-  started. A device running the Sub-IoT driver writes it before, which takes more than 13 ms on an
-  STM32L0, and misses the responses that start meanwhile. A responder which decodes a frame while it
-  receives it, as this physical layer does, answers within that time.
+* The scan statistics in the DLL status file (0x0B) are updated once every 100 scans, as with
+  Sub-IoT, but only in RAM: a read returns the current ones, and a reset brings back those of the
+  stored file. Writing them to an EEPROM or to flash would stop the CPU, for 13 to 26 ms on an
+  STM32L0. Bytes from the host or a response that arrive meanwhile would be lost, and a receiver on
+  a busy channel would wear the memory out within a few years. A device running the Sub-IoT driver
+  writes them to its EEPROM before it starts the receiver, and misses the responses that start
+  meanwhile. A responder which decodes a frame while it receives it, as this physical layer does,
+  answers within that time.
 * Every background frame announces its ETA as the first one of a Sub-IoT flood does, to the end of
   the scheduling period. The later frames of Sub-IoT announce a few ticks less, about 5 at low rate:
   receivers start their foreground scan that much earlier, which devices running Sub-IoT rely on
@@ -177,21 +181,54 @@ detectors, receiver bandwidths and transmit gain offset come from the factory se
 The stack uses the following chosen nodes:
 
 ``zephyr,sub-iot-eeprom``
-   EEPROM holding the file system, used when ``CONFIG_EEPROM`` is enabled. Otherwise
-   the file system is kept in RAM, which needs about 4.9 kB more RAM, and is reset to its default
-   content at each boot.
+   EEPROM holding the file system, used when ``CONFIG_EEPROM`` is enabled.
+
+``zephyr,sub-iot-storage-partition``
+   Flash partition holding the file system, used when ``CONFIG_NVS`` is enabled and there is no
+   EEPROM for it. See `File system`_. Without either of them, the file system is kept in RAM, and is
+   reset to its default content at each boot.
 
 ``zephyr,sub-iot-uart``
    UART of the serial modem interface (``CONFIG_SUB_IOT_MODEM_INTERFACE``), used
    to exchange ALP commands with a host.
 
-The random numbers come from the entropy driver, and the watchdog with the ``watchdog0`` alias is
-fed by the work queue when ``CONFIG_SUB_IOT_WATCHDOG`` is enabled.
+The random numbers come from the entropy driver.
 
-A failed assertion of the stack halts the system with a kernel panic, so a device in the field needs
-a way back. ``CONFIG_SUB_IOT_ASSERT_REBOOT`` reboots at once and reports a software reboot, as
-bare-metal Sub-IoT does with ``FRAMEWORK_DEBUG_ASSERT_REBOOT``. ``CONFIG_SUB_IOT_WATCHDOG`` leaves
-the reset to the watchdog and reports a watchdog reset, as bare-metal Sub-IoT does without it.
+Recovery from errors
+====================
+
+A device in the field must find its way back from any error. The module does its part by default;
+the application has to enable two options:
+
+``CONFIG_SUB_IOT_ASSERT_REBOOT``, enabled by default
+   Log the reason and reboot when an assertion of the stack fails, or when the radio or the storage
+   of the file system keeps failing. Without it, these errors halt the system with a kernel panic,
+   which helps to debug.
+
+``CONFIG_SUB_IOT_WATCHDOG``, enabled by default when the application enables ``CONFIG_WATCHDOG`` and the board has a ``watchdog0`` alias
+   Start the watchdog at boot. It resets the system when the work queue of the stack or the system
+   work queue, on which the LoRa driver handles the radio, is blocked for
+   ``CONFIG_SUB_IOT_WATCHDOG_TIMEOUT`` seconds.
+
+``CONFIG_RESET_ON_FATAL_ERROR``
+   Reboot after a CPU fault, a stack overflow or a kernel panic, where Zephyr halts the system by
+   default.
+
+The samples enable these on boards with a watchdog, as bare-metal Sub-IoT does by default. A reboot
+after an error reports a software reboot, and one by the watchdog a watchdog reset, in the
+``REBOOTED`` frame of the serial interface.
+
+The physical layer handles the errors of the radio as follows:
+
+* A radio that does not start at boot is initialized again when the stack needs it, every ten seconds
+  at most.
+* A reception that does not start, or that stops by itself, is started again. With factory settings
+  that the radio does not support, it waits for other ones instead.
+* A transmission that does not start or that fails is reported to the stack as a frame lost on air.
+* When ten receptions or ten transmissions in a row fail, or when the end of a transmission does not
+  come, the device reboots. When none succeeds after that either, the device goes on without, so
+  that the serial interface still answers, and tries the radio again from time to time. It then
+  reboots once per hour at most.
 
 Frames the stack cannot handle are dropped. This includes frames encrypted with another key,
 except with AES-CTR, which has no integrity check: such a frame may be executed as garbage, and
@@ -263,6 +300,43 @@ bare-metal firmware replaces it with the default content: the settings and the L
 to be written again. This start can take several seconds, as an EEPROM is slow to write. A
 bare-metal firmware does not change the last 8 bytes of the EEPROM. Erase them before returning
 from it to the same Zephyr firmware, which otherwise keeps the files of the bare-metal one.
+
+When the EEPROM cannot be used at boot, the device restarts once, and then logs an error and runs
+with the default files. They cannot be changed, and the UID file is empty.
+
+On a device without an EEPROM, the file system is stored in flash, with `Non-Volatile Storage (NVS)
+<https://docs.zephyrproject.org/latest/services/storage/nvs/nvs.html>`__, when the board has a
+partition for it:
+
+.. code-block:: devicetree
+
+   / {
+           chosen {
+                   zephyr,sub-iot-storage-partition = &storage_partition;
+           };
+   };
+
+.. code-block:: cfg
+
+   CONFIG_FLASH=y
+   CONFIG_NVS=y
+
+The files are then read from a copy in RAM, which needs about 4.9 kB, and a change is written to
+flash at once, in blocks of 32 bytes. The partition holds nothing else: the settings of Zephyr, which
+``CONFIG_LORAWAN_NVM_SETTINGS`` uses, need another one.
+
+* When the power fails during a write, each block has its content of before or after it. A file in
+  several blocks can have some of both, as in an EEPROM, where this is so for each byte. A file that
+  is being created exists completely after it, or not at all.
+* Default files that change with a firmware update replace all stored files, as in an EEPROM.
+* A partition that does not hold a valid file system is erased. When the flash does not work, the
+  device logs an error and runs with the default files: changed ones are then lost at a reset.
+* A write that starts a new flash sector also erases one, which stops the CPU for the time of the
+  erase, 22 ms on an STM32WL. Bytes that a UART receives meanwhile without DMA are lost.
+* The 16 KiB partition of the LoRa-E5 takes 2 to 3 million block writes with the 10,000 erase cycles
+  that its flash is specified for. The stack itself writes one block per 256 secured frames, for the
+  frame counter. The files that an application writes often determine the lifetime: one write per
+  minute gives 4 to 6 years, one every 10 seconds less than a year. Keep such files volatile.
 
 LoRaWAN
 *******

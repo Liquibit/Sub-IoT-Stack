@@ -4,7 +4,15 @@
  */
 
 / {
+	aliases {
+		watchdog0 = &iwdg;
+	};
+
 	chosen {
 		zephyr,sub-iot-eeprom = &eeprom;
 	};
+};
+
+&iwdg {
+	status = "okay";
 };
