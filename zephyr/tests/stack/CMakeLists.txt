@@ -12,6 +12,8 @@ target_sources(app PRIVATE
   src/test_sched.c
   src/test_timer.c
 )
+# A timer event changes while the timeout of the first one is calculated, see src/test_timer.c
+target_link_options(app PUBLIC -Wl,--wrap=z_impl_k_uptime_ticks)
 
 if(CONFIG_SUB_IOT_D7AP)
   target_sources(app PRIVATE src/test_fec.c src/test_phy.c)

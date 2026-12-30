@@ -187,7 +187,13 @@ inline error_t timer_post_task(task_t task, timer_tick_t time) { return timer_po
  */
 inline error_t timer_post_task_prio_delay(task_t task, timer_tick_t delay, uint8_t priority)
 {
-    return timer_post_task_prio(task, timer_get_counter_value() + delay, priority, 0, NULL);
+    timer_tick_t fire_time = timer_get_counter_value() + delay;
+
+    // a time of 0 means now, but the counter also gets there when it wraps around
+    if(fire_time == 0 && delay != 0)
+        fire_time = 1;
+
+    return timer_post_task_prio(task, fire_time, priority, 0, NULL);
 }
 /*! \brief Post a task to be scheduled with a certain \<delay\> with the default priority.
  *

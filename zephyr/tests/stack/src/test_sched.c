@@ -215,6 +215,71 @@ ZTEST(sub_iot_sched, test_cancel)
 		      records_get(0)->arg);
 }
 
+/* A cancelled task leaves the list of the priority it was posted with, and only that task does */
+ZTEST(sub_iot_sched, test_cancel_in_list)
+{
+	static const unsigned int order[] = {1, 0, 3};
+
+	for (unsigned int i = 0; i < 4; i++) {
+		zassert_equal(sched_post_task_prio(test_task(i), 4, NULL), SUCCESS);
+	}
+	zassert_equal(sched_cancel_task(test_task(1)), SUCCESS);
+	zassert_equal(sched_cancel_task(test_task(2)), SUCCESS);
+	zassert_equal(sched_cancel_task(test_task(2)), -EALREADY);
+
+	/* With another priority than before */
+	zassert_equal(sched_post_task_prio(test_task(1), 3, NULL), SUCCESS);
+
+	zassert_ok(records_wait(ARRAY_SIZE(order), K_MSEC(500)));
+	k_msleep(20);
+	zassert_equal(records_count(), ARRAY_SIZE(order), "Cancelled task ran");
+	ARRAY_FOR_EACH(order, i) {
+		zassert_equal(records_get(i)->index, order[i], "Task %u ran at %zu",
+			      records_get(i)->index, i);
+	}
+}
+
+static void *multiple_args[4];
+static size_t multiple_count;
+
+static void multiple_task(void *arg)
+{
+	if (multiple_count < ARRAY_SIZE(multiple_args)) {
+		multiple_args[multiple_count] = arg;
+	}
+	multiple_count++;
+}
+
+/* A task registered several times runs once for each argument it is posted with */
+ZTEST(sub_iot_sched, test_multiple_instances)
+{
+	for (unsigned int i = 0; i < 3; i++) {
+		zassert_equal(sched_register_task_allow_multiple(&multiple_task, i > 0), SUCCESS);
+	}
+	zassert_equal(sched_register_task(&multiple_task), -EALREADY);
+
+	multiple_count = 0;
+	for (unsigned int i = 1; i <= 3; i++) {
+		zassert_equal(sched_post_task_prio(&multiple_task, 4, UINT_TO_POINTER(i)), SUCCESS);
+	}
+	zassert_equal(sched_post_task_prio(&multiple_task, 4, UINT_TO_POINTER(3)), -EALREADY);
+	zassert_equal(sched_post_task_prio(&multiple_task, 4, UINT_TO_POINTER(4)), -ENOMEM);
+
+	zassert_equal(sched_cancel_task_with_arg(&multiple_task, UINT_TO_POINTER(4)), -EALREADY);
+	zassert_equal(sched_cancel_task_with_arg(&multiple_task, UINT_TO_POINTER(2)), SUCCESS);
+	zassert_false(sched_is_scheduled_with_arg(&multiple_task, UINT_TO_POINTER(2)));
+	zassert_true(sched_is_scheduled_with_arg(&multiple_task, UINT_TO_POINTER(3)));
+
+	/* The instance of the cancelled run is free again */
+	zassert_equal(sched_post_task_prio(&multiple_task, 4, UINT_TO_POINTER(4)), SUCCESS);
+
+	k_msleep(20);
+	zassert_equal(multiple_count, 3, "Task ran %zu times", multiple_count);
+	zassert_equal(multiple_args[0], UINT_TO_POINTER(1));
+	zassert_equal(multiple_args[1], UINT_TO_POINTER(3));
+	zassert_equal(multiple_args[2], UINT_TO_POINTER(4));
+}
+
 static atomic_t spin_count;
 static atomic_t spin_stop;
 static K_THREAD_STACK_DEFINE(spin_stack, 512);

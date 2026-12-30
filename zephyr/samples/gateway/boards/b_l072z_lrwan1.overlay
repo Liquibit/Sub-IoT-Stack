@@ -14,3 +14,16 @@
 	status = "okay";
 	current-speed = <115200>;
 };
+
+/*
+ * The UART has no FIFO, and a byte is lost when its interrupt waits for the time of the next one,
+ * 87 us. Give the other interrupts in use a lower priority: the kernel timer, in the .conf file,
+ * the radio and the random number generator.
+ */
+&exti {
+	interrupts = <5 1>, <6 1>, <7 1>;
+};
+
+&rng {
+	interrupts = <29 1>;
+};

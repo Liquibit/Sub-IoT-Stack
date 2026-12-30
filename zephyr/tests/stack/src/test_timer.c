@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <string.h>
 
+#include <zephyr/irq_offload.h>
 #include <zephyr/kernel.h>
 #include <zephyr/ztest.h>
 
@@ -274,6 +275,164 @@ ZTEST(sub_iot_timer, test_fire_time_in_past)
 	assert_fired_at(1, 1, ctx.now + 20);
 }
 
+static void isr_post_handler(struct k_timer *timer)
+{
+	ARG_UNUSED(timer);
+
+	ctx.sched_scheduled = k_is_in_isr();
+	ctx.now = timer_get_counter_value();
+	ctx.rc[0] = timer_post_task_prio(test_task(0), ctx.now + 40, DEFAULT_PRIORITY, 0, NULL);
+	ctx.rc[1] = timer_post_task_prio(test_task(1), ctx.now + 20, DEFAULT_PRIORITY, 0, NULL);
+	ctx.rc[2] = timer_post_task_prio(test_task(2), ctx.now + 10, DEFAULT_PRIORITY, 0, NULL);
+	ctx.rc[3] = timer_cancel_task(test_task(2));
+	ctx.rc[4] = timer_post_task_prio(test_task(3), ctx.now, DEFAULT_PRIORITY, 0, NULL);
+}
+
+static K_TIMER_DEFINE(isr_post_timer, isr_post_handler, NULL);
+
+ZTEST(sub_iot_timer, test_post_and_cancel_from_isr)
+{
+	/* The event pending when the interrupt handler runs is not the first one afterwards */
+	ctx.rc[5] = timer_post_task_delay(test_task(4), 200);
+	k_timer_start(&isr_post_timer, K_MSEC(5), K_NO_WAIT);
+
+	zassert_ok(records_wait(4, K_MSEC(500)));
+	zassert_true(ctx.sched_scheduled, "Timer handler not run in interrupt context");
+	for (unsigned int i = 0; i < 6; i++) {
+		zassert_equal(ctx.rc[i], SUCCESS, "Call %u failed (%d)", i, ctx.rc[i]);
+	}
+
+	assert_fired_at(0, 3, ctx.now);
+	assert_fired_at(1, 1, ctx.now + 20);
+	assert_fired_at(2, 0, ctx.now + 40);
+	zassert_equal(records_get(3)->index, 4);
+
+	k_msleep(50);
+	zassert_equal(records_count(), 4, "Cancelled task ran");
+}
+
+/*
+ * Interrupt that comes while timer_arm() calculates the timeout of the first timer event, just
+ * before it reads the uptime. It changes the timer events, so the calculated timeout is wrong.
+ */
+static irq_offload_routine_t arm_isr;
+static bool arm_irq_locked;
+
+int64_t __real_z_impl_k_uptime_ticks(void);
+int64_t __wrap_z_impl_k_uptime_ticks(void);
+
+int64_t __wrap_z_impl_k_uptime_ticks(void)
+{
+	irq_offload_routine_t isr = arm_isr;
+
+	if ((isr != NULL) && !k_is_in_isr() && (k_current_get() == stack_thread)) {
+		unsigned int key = irq_lock();
+
+		arm_isr = NULL;
+		arm_irq_locked = !arch_irq_unlocked(key);
+		irq_unlock(key);
+
+		/* With the interrupts locked, it would come later */
+		if (!arm_irq_locked) {
+			irq_offload(isr, NULL);
+		}
+	}
+
+	return __real_z_impl_k_uptime_ticks();
+}
+
+static void arm_isr_post(const void *arg)
+{
+	ARG_UNUSED(arg);
+
+	ctx.rc[2] = timer_post_task_prio(test_task(2), ctx.now + 20, DEFAULT_PRIORITY, 0, NULL);
+}
+
+static void post_interrupted(void *arg)
+{
+	ARG_UNUSED(arg);
+
+	ctx.now = timer_get_counter_value();
+	arm_isr = arm_isr_post;
+	ctx.rc[0] = timer_post_task_prio(test_task(0), ctx.now + 100, DEFAULT_PRIORITY, 0, NULL);
+	ctx.rc[1] = (arm_isr == NULL) ? SUCCESS : FAIL;
+}
+
+static void cancel_interrupted(void *arg)
+{
+	ARG_UNUSED(arg);
+
+	ctx.now = timer_get_counter_value();
+	(void)timer_post_task_prio(test_task(1), ctx.now + 10, DEFAULT_PRIORITY, 0, NULL);
+	(void)timer_post_task_prio(test_task(0), ctx.now + 100, DEFAULT_PRIORITY, 0, NULL);
+	arm_isr = arm_isr_post;
+	ctx.rc[0] = timer_cancel_task(test_task(1));
+	ctx.rc[1] = (arm_isr == NULL) ? SUCCESS : FAIL;
+}
+
+/*
+ * The first timer event determines the timeout, also when an interrupt handler posts it while the
+ * timeout of a later one is calculated. The interrupts must not be locked during the calculation:
+ * a UART without FIFO loses a byte when its interrupt waits too long.
+ */
+ZTEST(sub_iot_timer, test_post_from_isr_during_arm)
+{
+	void (*const calls[])(void *arg) = {post_interrupted, cancel_interrupted};
+
+	ARRAY_FOR_EACH(calls, i) {
+		zassert_ok(records_reset());
+		zassert_ok(run_on_stack(calls[i], NULL));
+
+		zassert_equal(ctx.rc[0], SUCCESS);
+		zassert_equal(ctx.rc[1], SUCCESS, "No timeout calculated in call %zu", i);
+		zassert_false(arm_irq_locked, "Interrupts locked in call %zu", i);
+		zassert_equal(ctx.rc[2], SUCCESS);
+
+		zassert_ok(records_wait(2, K_MSEC(500)));
+		assert_fired_at(0, 2, ctx.now + 20);
+		assert_fired_at(1, 0, ctx.now + 100);
+	}
+}
+
+static void post_until_wrap(void *arg)
+{
+	timer_event event = {.f = test_task(1), .priority = DEFAULT_PRIORITY};
+
+	ARG_UNUSED(arg);
+
+	ctx.now = timer_get_counter_value();
+	ctx.rc[0] = timer_post_task_prio_delay(test_task(0), 0U - ctx.now, DEFAULT_PRIORITY);
+	event.next_event = 0U - timer_get_counter_value();
+	ctx.rc[1] = timer_add_event(&event);
+	ctx.timer_scheduled[0] = timer_is_task_scheduled(test_task(0));
+	ctx.timer_scheduled[1] = timer_is_task_scheduled(test_task(1));
+}
+
+/* A delay that ends when the counter wraps around to 0, the fire time that means now */
+ZTEST(sub_iot_timer, test_delay_until_wrap_around)
+{
+	int64_t start = k_uptime_ticks();
+	uint64_t near_wrap = ((uint64_t)(UINT32_MAX - 50U) * CONFIG_SYS_CLOCK_TICKS_PER_SEC) /
+			     TIMER_TICKS_PER_SEC;
+	int err;
+	int wait_err;
+
+	sys_clock_tick_set(near_wrap);
+	err = run_on_stack(post_until_wrap, NULL);
+	wait_err = records_wait(2, K_MSEC(500));
+	/* Back to the uptime of the other tests */
+	sys_clock_tick_set((uint64_t)start + ((uint64_t)k_uptime_ticks() - near_wrap));
+
+	zassert_ok(err);
+	zassert_ok(wait_err);
+	zassert_true(ctx.now > UINT32_MAX - 60U, "Counter at %u", ctx.now);
+	for (unsigned int i = 0; i < 2; i++) {
+		zassert_equal(ctx.rc[i], SUCCESS);
+		zassert_true(ctx.timer_scheduled[i], "Delay %u ended at once", i);
+		assert_fired_at(i, i, 1);
+	}
+}
+
 ZTEST(sub_iot_timer, test_counter_rate)
 {
 	int64_t uptime_start;
@@ -327,6 +486,7 @@ static void timer_before(void *fixture)
 {
 	ARG_UNUSED(fixture);
 
+	arm_isr = NULL;
 	memset(&ctx, 0, sizeof(ctx));
 	zassert_ok(records_reset(), "Stack thread not responding");
 }

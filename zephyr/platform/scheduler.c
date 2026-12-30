@@ -17,6 +17,11 @@
  * tasks of the expired events. A task thus only takes a list node and its
  * timer event state, whatever the number of registered tasks.
  *
+ * Interrupts must not stay locked for long: a UART without FIFO loses a byte when
+ * its interrupt has to wait for the time of one byte, 87 us at 115200 baud. The
+ * lock is therefore never held while the table of tasks is searched, a fire time
+ * is converted or the kernel timeout is changed.
+ *
  * The timer counter runs at 1024 ticks per second and is derived from the
  * kernel uptime.
  */
@@ -24,9 +29,12 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/spinlock.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/div64.h>
 #include <zephyr/sys/slist.h>
 #include <zephyr/sys/util.h>
 
+#include "debug.h"
 #include "errors.h"
 #include "scheduler.h"
 #include "timer.h"
@@ -56,13 +64,19 @@ struct sub_iot_task {
 	/* Period of a periodic timer event, 0 for a single shot */
 	timer_tick_t period;
 	uint8_t timer_priority: 3;
-	/* Registered with sched_register_task_allow_multiple(), see find_posted() */
-	uint8_t multiple: 1;
+	/* Priority of the posted run, the list the task is in */
+	uint8_t priority: 3;
 	uint8_t posted: 1;
 	uint8_t timer_pending: 1;
+	/* Registered with sched_register_task_allow_multiple(), see find_posted() */
+	bool multiple;
+	/* Index of the next instance of a task registered several times, 0 for the last one */
+	uint8_t next_instance;
 };
 
 BUILD_ASSERT(MIN_PRIORITY < BIT(3), "Priorities do not fit in the task state");
+BUILD_ASSERT(CONFIG_SUB_IOT_SCHEDULER_MAX_TASKS <= UINT8_MAX,
+	     "Task indexes do not fit in the task state");
 
 K_THREAD_STACK_DEFINE(sub_iot_work_q_stack, CONFIG_SUB_IOT_WORKQ_STACK_SIZE);
 struct k_work_q sub_iot_work_q;
@@ -73,16 +87,20 @@ static void timer_handler(struct k_work *work);
 static K_WORK_DEFINE(run_work, run_handler);
 static K_WORK_DELAYABLE_DEFINE(timer_work, timer_handler);
 
+/* Tasks are only added, and their function does not change: find_task() needs no lock */
 static struct sub_iot_task tasks[CONFIG_SUB_IOT_SCHEDULER_MAX_TASKS];
 static size_t task_count;
 /* Posted tasks per priority, the highest first, in the order they run. Zeroed lists are empty. */
 static sys_slist_t run_lists[PRIORITY_COUNT];
 static struct sub_iot_task *current_task;
 static struct k_spinlock lock;
+/* Incremented with the lock held when a timer event changes, see timer_arm() */
+static atomic_t timer_changes;
 
 static uint64_t counter_from_ticks(int64_t ticks)
 {
-	return ((uint64_t)ticks * TIMER_TICKS_PER_SEC) / CONFIG_SYS_CLOCK_TICKS_PER_SEC;
+	return sys_div64_u32_const((uint64_t)ticks * TIMER_TICKS_PER_SEC,
+				   CONFIG_SYS_CLOCK_TICKS_PER_SEC);
 }
 
 timer_tick_t timer_get_counter_value(void)
@@ -117,7 +135,8 @@ static k_timeout_t timeout_at(timer_tick_t fire_time)
 
 /*
  * Pending timer event that expires first, and expired already if due is set.
- * Must be called with the lock held.
+ * Called without the lock: the result only holds if timer_changes is still the
+ * same afterwards.
  */
 static struct sub_iot_task *first_timer(timer_tick_t now, bool due)
 {
@@ -142,16 +161,43 @@ static struct sub_iot_task *first_timer(timer_tick_t now, bool due)
 	return first;
 }
 
-/* Schedule the timer work item for the first timer event. Must be called with the lock held. */
+/*
+ * Schedule the timer work item for the first timer event. Must be called after
+ * each change of a timer event, without the lock.
+ *
+ * Another thread cannot run meanwhile. An interrupt handler can change a timer
+ * event and schedule the work item itself, for an earlier time than the one found
+ * here before: start again in that case.
+ */
 static void timer_arm(void)
 {
-	struct sub_iot_task *first = first_timer(0U, false);
+	bool in_isr = k_is_in_isr();
+	struct sub_iot_task *first;
+	atomic_val_t changes;
+	k_timeout_t timeout;
 
-	if (first != NULL) {
-		(void)k_work_reschedule_for_queue(&sub_iot_work_q, &timer_work,
-						  timeout_at(first->fire_time));
-	} else {
-		(void)k_work_cancel_delayable(&timer_work);
+	if (!in_isr) {
+		k_sched_lock();
+	}
+
+	do {
+		changes = atomic_get(&timer_changes);
+		first = first_timer(0U, false);
+		timeout = (first != NULL) ? timeout_at(first->fire_time) : K_FOREVER;
+
+		/*
+		 * Stop the timeout first: the kernel would do both with interrupts locked, and
+		 * each can program its clock. The work item is not cancelled, as it could not
+		 * be submitted again until its handler, which can be the caller, returns.
+		 */
+		(void)k_work_reschedule_for_queue(&sub_iot_work_q, &timer_work, K_FOREVER);
+		if (first != NULL) {
+			(void)k_work_reschedule_for_queue(&sub_iot_work_q, &timer_work, timeout);
+		}
+	} while (atomic_get(&timer_changes) != changes);
+
+	if (!in_isr) {
+		k_sched_unlock();
 	}
 }
 
@@ -163,6 +209,7 @@ static void timer_arm(void)
 static void task_post(struct sub_iot_task *task, uint8_t priority, void *arg)
 {
 	task->posted = true;
+	task->priority = priority;
 	task->arg = arg;
 	sys_slist_append(&run_lists[priority], &task->node);
 }
@@ -217,32 +264,45 @@ static void run_handler(struct k_work *work)
 /* Posts the tasks of the expired timer events, the first expired first */
 static void timer_handler(struct k_work *work)
 {
-	k_spinlock_key_t key = k_spin_lock(&lock);
 	timer_tick_t now = timer_get_counter_value();
 	struct sub_iot_task *task;
+	k_spinlock_key_t key;
+	atomic_val_t changes;
 
 	ARG_UNUSED(work);
 
-	for (task = first_timer(now, true); task != NULL; task = first_timer(now, true)) {
-		/* An event expiring while the task is posted does not post it again */
-		if (!task->posted) {
-			task_post(task, task->timer_priority, task->timer_arg);
+	while (true) {
+		changes = atomic_get(&timer_changes);
+		task = first_timer(now, true);
+		if (task == NULL) {
+			break;
 		}
 
-		if (task->period > 0U) {
-			task->fire_time = now + task->period;
-		} else {
-			task->timer_pending = false;
+		key = k_spin_lock(&lock);
+
+		/* Search again if the event was changed or cancelled meanwhile */
+		if (atomic_get(&timer_changes) == changes) {
+			/* An event expiring while the task is posted does not post it again */
+			if (!task->posted) {
+				task_post(task, task->timer_priority, task->timer_arg);
+			}
+
+			if (task->period > 0U) {
+				task->fire_time = now + task->period;
+			} else {
+				task->timer_pending = false;
+			}
+			atomic_inc(&timer_changes);
 		}
+
+		k_spin_unlock(&lock, key);
 	}
 
 	timer_arm();
-	k_spin_unlock(&lock, key);
-
 	run_kick();
 }
 
-/* Must be called with the lock held */
+/* First instance of a task */
 static struct sub_iot_task *find_task(task_t fn)
 {
 	for (size_t i = 0; i < task_count; i++) {
@@ -254,17 +314,21 @@ static struct sub_iot_task *find_task(task_t fn)
 	return NULL;
 }
 
-/*
- * Instance of a task registered several times that is posted with an argument.
- * A task registered once is posted with any argument. Must be called with the
- * lock held.
- */
-static struct sub_iot_task *find_posted(task_t fn, void *arg)
+static struct sub_iot_task *next_instance(const struct sub_iot_task *task)
 {
-	for (size_t i = 0; i < task_count; i++) {
-		if ((tasks[i].fn == fn) && tasks[i].posted &&
-		    (!tasks[i].multiple || (tasks[i].arg == arg))) {
-			return &tasks[i];
+	return (task->next_instance != 0U) ? &tasks[task->next_instance] : NULL;
+}
+
+/*
+ * Instance of a task registered several times that is posted with an argument,
+ * from its first instance. A task registered once is posted with any argument.
+ * Must be called with the lock held.
+ */
+static struct sub_iot_task *find_posted(struct sub_iot_task *task, void *arg)
+{
+	for (; task != NULL; task = next_instance(task)) {
+		if (task->posted && (!task->multiple || (task->arg == arg))) {
+			return task;
 		}
 	}
 
@@ -273,30 +337,54 @@ static struct sub_iot_task *find_posted(task_t fn, void *arg)
 
 error_t sched_register_task_allow_multiple(task_t fn, bool allow)
 {
-	k_spinlock_key_t key = k_spin_lock(&lock);
-	struct sub_iot_task *task = find_task(fn);
+	struct sub_iot_task *task;
 	error_t err = SUCCESS;
+	k_spinlock_key_t key;
+	size_t count;
 
-	if ((task != NULL) && !allow) {
-		err = -EALREADY;
-	} else if (task_count == ARRAY_SIZE(tasks)) {
-		LOG_ERR("Too many tasks, increase CONFIG_SUB_IOT_SCHEDULER_MAX_TASKS");
+	while (true) {
+		count = task_count;
+		task = find_task(fn);
+		if ((task != NULL) && !allow) {
+			return -EALREADY;
+		}
+
+		key = k_spin_lock(&lock);
+		if (task_count == count) {
+			break;
+		}
+
+		/* A task was registered meanwhile, it can be the same one */
+		k_spin_unlock(&lock, key);
+	}
+
+	if (count == ARRAY_SIZE(tasks)) {
 		err = -ENOMEM;
 	} else {
-		task = &tasks[task_count];
-		task->fn = fn;
-		task->multiple = allow;
-		task_count++;
+		tasks[count].fn = fn;
+		tasks[count].multiple = allow;
 
 		/* Earlier instances of the task now also match on the argument */
-		for (size_t i = 0; i < task_count; i++) {
-			if (tasks[i].fn == fn) {
-				tasks[i].multiple = allow;
+		while (task != NULL) {
+			task->multiple = true;
+			if (task->next_instance == 0U) {
+				task->next_instance = (uint8_t)count;
+				break;
 			}
+			task = next_instance(task);
 		}
+
+		task_count++;
 	}
 
 	k_spin_unlock(&lock, key);
+
+	if (err != SUCCESS) {
+		LOG_ERR("Too many tasks, increase CONFIG_SUB_IOT_SCHEDULER_MAX_TASKS");
+	}
+
+	/* As scheduler.h says: no caller expects it, and the stack needs each task */
+	assert(err != -ENOMEM);
 
 	return err;
 }
@@ -304,26 +392,26 @@ error_t sched_register_task_allow_multiple(task_t fn, bool allow)
 error_t sched_post_task_prio(task_t fn, uint8_t priority, void *arg)
 {
 	k_spinlock_key_t key;
-	struct sub_iot_task *task = NULL;
+	struct sub_iot_task *task;
 	error_t err = SUCCESS;
 
 	if (priority > MIN_PRIORITY) {
 		return -ESIZE;
 	}
 
+	task = find_task(fn);
+	if (task == NULL) {
+		return -EINVAL;
+	}
+
 	key = k_spin_lock(&lock);
 
-	if (find_task(fn) == NULL) {
-		err = -EINVAL;
-	} else if (find_posted(fn, arg) != NULL) {
+	if (find_posted(task, arg) != NULL) {
 		err = -EALREADY;
 	} else {
 		/* First instance of the task that is not posted */
-		for (size_t i = 0; i < task_count; i++) {
-			if ((tasks[i].fn == fn) && !tasks[i].posted) {
-				task = &tasks[i];
-				break;
-			}
+		while ((task != NULL) && task->posted) {
+			task = next_instance(task);
 		}
 
 		if (task == NULL) {
@@ -344,24 +432,22 @@ error_t sched_post_task_prio(task_t fn, uint8_t priority, void *arg)
 
 error_t sched_cancel_task_with_arg(task_t fn, void *arg)
 {
-	k_spinlock_key_t key = k_spin_lock(&lock);
-	struct sub_iot_task *task;
+	struct sub_iot_task *task = find_task(fn);
 	error_t err = SUCCESS;
+	k_spinlock_key_t key;
 
-	if (find_task(fn) == NULL) {
-		err = -EINVAL;
+	if (task == NULL) {
+		return -EINVAL;
+	}
+
+	key = k_spin_lock(&lock);
+
+	task = find_posted(task, arg);
+	if (task == NULL) {
+		err = -EALREADY;
 	} else {
-		task = find_posted(fn, arg);
-		if (task == NULL) {
-			err = -EALREADY;
-		} else {
-			task->posted = false;
-			for (size_t prio = 0; prio < ARRAY_SIZE(run_lists); prio++) {
-				if (sys_slist_find_and_remove(&run_lists[prio], &task->node)) {
-					break;
-				}
-			}
-		}
+		task->posted = false;
+		(void)sys_slist_find_and_remove(&run_lists[task->priority], &task->node);
 	}
 
 	k_spin_unlock(&lock, key);
@@ -371,8 +457,9 @@ error_t sched_cancel_task_with_arg(task_t fn, void *arg)
 
 bool sched_is_scheduled_with_arg(task_t fn, void *arg)
 {
+	struct sub_iot_task *task = find_task(fn);
 	k_spinlock_key_t key = k_spin_lock(&lock);
-	bool posted = (find_posted(fn, arg) != NULL);
+	bool posted = (find_posted(task, arg) != NULL);
 
 	k_spin_unlock(&lock, key);
 
@@ -424,53 +511,72 @@ error_t timer_post_task_prio(task_t fn, timer_tick_t fire_time, uint8_t priority
 		return sched_post_task_prio(fn, priority, arg);
 	}
 
-	key = k_spin_lock(&lock);
-
 	task = find_task(fn);
 	if (task == NULL) {
-		err = EINVAL;
-	} else if (task->timer_pending) {
-		/* Only the timing of a pending event can be updated */
-		if (task->timer_priority == priority) {
-			task->fire_time = fire_time;
-			task->period = period;
-			timer_arm();
-		} else {
-			err = EALREADY;
-		}
+		return EINVAL;
+	}
+
+	key = k_spin_lock(&lock);
+
+	/* Only the timing of a pending event can be updated */
+	if (task->timer_pending && (task->timer_priority != priority)) {
+		err = EALREADY;
 	} else {
-		task->timer_pending = true;
+		if (!task->timer_pending) {
+			task->timer_pending = true;
+			task->timer_priority = priority;
+			task->timer_arg = arg;
+		}
 		task->fire_time = fire_time;
 		task->period = period;
-		task->timer_priority = priority;
-		task->timer_arg = arg;
-		timer_arm();
+		atomic_inc(&timer_changes);
 	}
 
 	k_spin_unlock(&lock, key);
+
+	if (err == SUCCESS) {
+		timer_arm();
+	}
 
 	return err;
 }
 
 error_t timer_add_event(timer_event *event)
 {
-	return timer_post_task_prio(event->f, timer_get_counter_value() + event->next_event,
-				    event->priority, event->period, event->arg);
+	timer_tick_t fire_time = timer_get_counter_value() + event->next_event;
+
+	/* A fire time of 0 means now, but the counter also gets there when it wraps around */
+	if ((fire_time == 0U) && (event->next_event != 0U)) {
+		fire_time = 1U;
+	}
+
+	return timer_post_task_prio(event->f, fire_time, event->priority, event->period,
+				    event->arg);
 }
 
 error_t timer_cancel_task(task_t fn)
 {
-	k_spinlock_key_t key = k_spin_lock(&lock);
 	struct sub_iot_task *task = find_task(fn);
 	error_t err = EALREADY;
+	k_spinlock_key_t key;
 
-	if ((task != NULL) && task->timer_pending) {
+	if (task == NULL) {
+		return EALREADY;
+	}
+
+	key = k_spin_lock(&lock);
+
+	if (task->timer_pending) {
 		task->timer_pending = false;
-		timer_arm();
+		atomic_inc(&timer_changes);
 		err = SUCCESS;
 	}
 
 	k_spin_unlock(&lock, key);
+
+	if (err == SUCCESS) {
+		timer_arm();
+	}
 
 	return err;
 }
@@ -483,13 +589,9 @@ void timer_cancel_event(timer_event *event)
 
 bool timer_is_task_scheduled(task_t fn)
 {
-	k_spinlock_key_t key = k_spin_lock(&lock);
 	struct sub_iot_task *task = find_task(fn);
-	bool pending = (task != NULL) && task->timer_pending;
 
-	k_spin_unlock(&lock, key);
-
-	return pending;
+	return (task != NULL) && task->timer_pending;
 }
 
 timer_tick_t timer_calculate_difference(timer_tick_t start_time, timer_tick_t stop_time)
